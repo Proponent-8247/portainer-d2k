@@ -40,9 +40,9 @@ type Config struct {
 
 	// NetworkIsolation enables native Kubernetes NetworkPolicy enforcement.
 	// This requires an enforcing CNI and explicit cluster CIDRs.
-	NetworkIsolation bool `env:"D2K_NETWORK_ISOLATION,default=false"`
-	PodCIDRs string `env:"D2K_POD_CIDRS"`
-	ServiceCIDRs string `env:"D2K_SERVICE_CIDRS"`
+	NetworkIsolation     bool   `env:"D2K_NETWORK_ISOLATION,default=false"`
+	PodCIDRs             string `env:"D2K_POD_CIDRS"`
+	ServiceCIDRs         string `env:"D2K_SERVICE_CIDRS"`
 	NetworkExcludedCIDRs string `env:"D2K_NETWORK_EXCLUDED_CIDRS"`
 
 	// SwarmMode enables the Docker Swarm API surface in addition to the standard

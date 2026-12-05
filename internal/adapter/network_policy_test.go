@@ -14,7 +14,7 @@ func isolationDeployment(name, token, networks string) appsv1.Deployment {
 	labels := map[string]string{types.LabelManagedBy: types.LabelManagedByValue, isolationMemberLabel: token}
 	return appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: labels, Annotations: map[string]string{types.AnnotationNetworks: networks}},
-		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}}},
+		Spec:       appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}}},
 	}
 }
 

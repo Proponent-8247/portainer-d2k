@@ -209,7 +209,7 @@ func isolationDNSRule() networkingv1.NetworkPolicyEgressRule {
 	return networkingv1.NetworkPolicyEgressRule{
 		To: []networkingv1.NetworkPolicyPeer{{
 			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
-			PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
 		}},
 		Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &port}, {Protocol: &udp, Port: &port}},
 	}
@@ -289,7 +289,7 @@ func compileIsolationPolicies(namespace string, records []networkRecord, deploym
 			desired[name] = isolationPolicy(namespace, name, networkingv1.NetworkPolicySpec{
 				PodSelector: isolationSelector([]string{token}),
 				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
-				Ingress: []networkingv1.NetworkPolicyIngressRule{{From: world, Ports: ports}},
+				Ingress:     []networkingv1.NetworkPolicyIngressRule{{From: world, Ports: ports}},
 			})
 		}
 	}
@@ -305,8 +305,8 @@ func compileIsolationPolicies(namespace string, records []networkRecord, deploym
 		desired[policyName] = isolationPolicy(namespace, policyName, networkingv1.NetworkPolicySpec{
 			PodSelector: selector,
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{peer}}},
-			Egress: egress,
+			Ingress:     []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{peer}}},
+			Egress:      egress,
 		})
 	}
 	return desired, nil
