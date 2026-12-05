@@ -1,17 +1,15 @@
 # RECOVERY_JOURNAL — D2K upstream compatibility and health-check remediation
 
 ## Current recovery pointer
-- Checkpoint: U5 (2026-12-05)
-- Working branch: `feature/docker-healthchecks-upstream`
-- Latest functional/test source AND fully validated old-baseline SHA: `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`
-- Pre-checkpoint audit commit: `8eb7f3daa357f7691b76db06e98ddc5987c0ed9d` (documentation only)
-- Frozen second review source: `96d3f9209ac48dacacb5dd8330e6d86129eb674c`
-- Original upstream merge base: `2508dde0d06476029be6aaee999b01c8262b6cc0`
-- Audited upstream SHA / 1.3.1: `302cfa72d7c9f2500d4216f23e381b209a062d82`
-- Audits: `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md` (UP-001–012); `WHOLE-BRANCH-UPSTREAM-AUDIT-2026-12-05.md` (BA-001–015, full branch/CI inventory and source-level findings)
-- Ledger: 13 OPEN / 1 IN PROGRESS (002) / 4 FIXED (001, 003, 005, 017), old baseline only.
-- Validation: focused 47573056682, six-case live Kind 47573056646, full Go/race and dual-arch OCI 47573056648 ALL PASS at exact functional SHA above; reverified U5.
-- NEXT: verify durable audit and continue expanded source/test audit, starting upstream container/swarm/events/logs/translate and storage/API lifecycle, then deployment/release/security/corpus coverage. Resolve audit document factual errors if found. Verify registry digest and rulesets; independently reproduce new BA source hypotheses in isolated tests. Once audit complete, forward-port network first on 1.3.1 using compact 26a3ba20 protections, preserve fork-specific kit publishing separately; then native-first health/Swarm. No wholesale merge or release mutation. No runtime closure without exact-SHA live evidence.
+- Checkpoint: F1 (2026-12-05), authorized forward-port in progress.
+- Canonical journal branch: `feature/docker-healthchecks-upstream` (legacy source preserved).
+- Last fully validated old-baseline SHA: `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`; frozen review `96d3f9209ac48dacacb5dd8330e6d86129eb674c`.
+- New upstream base: `302cfa72d7c9f2500d4216f23e381b209a062d82` (1.3.1).
+- CI-only branch `upstream/ci-1.3.1`: `cf12f6ac2038f93ca6d77992b4e4407c794a163f`.
+- Network branch `feature/network-isolation-1.3.1`: `7b1432fea0359aa8a4b7853dcbfeda4488fe08ef`.
+- Health branch `feature/healthchecks-1.3.1`: `0f99aa644693bf83428f38d9e79c0aa9ccea7129`.
+- Old HC-PRR ledger unchanged: 13 OPEN / 1 IN PROGRESS / 4 FIXED on old baseline only. UP-001–012 and BA-001–015 remain active applicability/acceptance register.
+- NEXT: finish native-first network isolation policy compilation/reconciliation, stable unique workload membership, offline legacy import/cutover and Compose/Swarm lifecycle wiring. Health: native health config committed; port Swarm health task lifecycle, durable slots, UID and Lease fencing, preserve upstream security and one-shot Pods. Recheck exact CI on each SHA; resolve formatter/build/race failures before promotion. No integration release or upstream PR before qualification.
 
 ## Journal protocol
 This is the canonical current pointer and append-only chronological recovery log. Preserve historical checkpoints; only replace the single pointer above. Earlier R1–R6 entries remain intact in `HEALTHCHECK-RECOVERY-JOURNAL.md`. Findings are authoritative in `POST-REMEDIATION-REMEDIATION-HEALTHCHECK.md` and frozen review in `POST-REMEDIATION-REVIEW-HEALTHCHECK.md`. At each substantive checkpoint record pinned source/base, current branch SHA, validated SHA and exact CI results, coverage/findings, unresolved blockers and precise NEXT. Verify the committed journal from GitHub. Do not equate compile/unit green with positive/adversarial Kubernetes acceptance. Never rewrite published history or push unaccepted work into release branches.
@@ -49,3 +47,10 @@ This is the canonical current pointer and append-only chronological recovery log
 - Recovered U4; independently enumerated all 14 fork and 3 upstream branches, exact tips, both-direction ancestry, recursive file tree equality for duplicate/snapshot refs, and current release/PR state. All 14 fork branches remain five behind 1.3.1; health and network diverge at 2508dde0. Two network submission refs are identical file trees; compact 26a3ba20 retains safety checks absent from develop. Five CI base refs identical and three historical validation refs workflow-only differences.
 - Audit document committed at 8eb7f3daa357f7691b76db06e98ddc5987c0ed9d. BA-001–015 source/contract findings, no new live reproductions. Exact-head CI rechecked, including develop GHCR publish success and legacy publisher credential failures, compact network PR green Go/OCI but no Cilium evidence, health functional SHA green and docs-only subsequent delta. Original HC ledger unchanged.
 - Product changes NONE; no release, merge, branch deletion or submission. Full branch inventory completed, not exhaustive code audit or new runtime qualification. Continue from NEXT above. Preserve all historical evidence and requalify against current upstream.
+
+## F1 — Authorized forward-port initiated
+- U5 journal verified from GitHub. User authorizes D1/D2/D3 recommendations, reconciliation, implementation and necessary migration for eventual upstream submission. Pinned current upstream remains 302cfa72. Created independent network/health refs from that base; CI common commit cf12f6ac corrects Buildx PR local context and strict module metadata; separate upstream CI-only ref. No historical refs deleted or release branch changed.
+- Network 5533729c preserves requested internal/attachable in namespace records, protects reserved labels, rejects corrupt/mis-keyed record parsing and propagates storage failures; default flat-mode API still warns and does not claim enforcement. 7b1432fe adds explicit conflict-safe legacy ConfigMap import helper with tests, retains old state; not yet wired to activation or workload/policy migration.
+- Health ef02e964 ports validated original Docker health config readback on native readiness, rejects malformed inputs and guards probe arithmetic overflow; format-only failure 47576045808 corrected 0f99aa64. Custom Swarm health monitor/slots not yet ported; no closure claims.
+- Temporary exact-source validation workflow on feature branches: 6cde12a8 network run 47575967527 and 8d62a6a0 health baseline 47575974749 (OCI success; source race running when checked); 7b1432fe run 47576121985 (source reached vet; pending). Remove temporary workflow before upstream submission. No fresh live Cilium/Kind acceptance. Container git clone blocked by DNS (github.com); GitHub connector works, Actions available.
+- Preserve upstream API 1.52, mTLS, Pod Security, admission, project DNS, direct-Pod lifecycle and generated routes. Do not promote native probe metadata or migration helper alone as complete feature. 
