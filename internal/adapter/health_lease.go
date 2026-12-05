@@ -183,5 +183,14 @@ func (a *KubernetesDockerAdapter) releaseHealthManagerLease(ctx context.Context)
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != a.healthLeaseID {
 		return
 	}
-	_ = a.client.CoordinationV1().Leases(a.namespace).Delete(ctx, healthManagerLeaseName, metav1.DeleteOptions{})
+	// A successor can take over the same Lease object after our GET. UID
+	// alone cannot fence that in-place update, so require the observed
+	// ResourceVersion as well. A conflict means we must not release it.
+	options := metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{
+			UID:             &lease.UID,
+			ResourceVersion: &lease.ResourceVersion,
+		},
+	}
+	_ = a.client.CoordinationV1().Leases(a.namespace).Delete(ctx, healthManagerLeaseName, options)
 }
