@@ -84,6 +84,15 @@ type CreateNetworkOptions struct {
 // CreateNetwork accepts a docker network create call and returns a synthetic
 // network backed by the target namespace.
 func (a *KubernetesDockerAdapter) CreateNetwork(ctx context.Context, opts CreateNetworkOptions) (*NetworkSummary, []string, error) {
+	defer a.lockIsolation()()
+	if a.isolation != nil {
+		if slices.Contains([]string{"bridge", "host", "none", "ingress", a.namespace}, opts.Name) {
+			return nil, nil, errdefs.InvalidParameter(fmt.Errorf("reserved network name %q", opts.Name))
+		}
+		if opts.Driver != "" && opts.Driver != "bridge" && opts.Driver != "overlay" {
+			return nil, nil, errdefs.InvalidParameter(fmt.Errorf("network driver %q cannot be isolated", opts.Driver))
+		}
+	}
 	if opts.Name == "" {
 		return nil, nil, errdefs.InvalidParameter(fmt.Errorf("network name is required"))
 	}
@@ -93,7 +102,7 @@ func (a *KubernetesDockerAdapter) CreateNetwork(ctx context.Context, opts Create
 	}
 
 	var optionWarnings []string
-	if opts.Internal {
+	if opts.Internal && a.isolation == nil {
 		optionWarnings = append(optionWarnings, "internal is not enforced: containers can reach outside the cluster")
 	}
 	if opts.IPAMConfigured {
@@ -110,7 +119,7 @@ func (a *KubernetesDockerAdapter) CreateNetwork(ctx context.Context, opts Create
 	}
 	warnings := slices.Clone(optionWarnings)
 
-	if opts.Name != a.namespace && opts.Name != "bridge" && opts.Name != "host" {
+	if a.isolation == nil && opts.Name != a.namespace && opts.Name != "bridge" && opts.Name != "host" {
 		warnings = append(warnings, fmt.Sprintf(
 			"network %q created but Kubernetes namespace networking is flat - "+
 				"all containers share the same network regardless of which network they are assigned to",
@@ -138,7 +147,7 @@ func (a *KubernetesDockerAdapter) CreateNetwork(ctx context.Context, opts Create
 	if err := a.recordNetwork(ctx, record); err != nil {
 		return nil, nil, err
 	}
-	summary := record.summary(a.namespace)
+	summary := a.networkSummary(record)
 	return &summary, warnings, nil
 }
 
@@ -203,7 +212,11 @@ func (a *KubernetesDockerAdapter) ListNetworks(ctx context.Context) ([]NetworkSu
 
 	// Include the networks created with CreateNetwork.
 	for _, r := range records {
-		networks = append(networks, r.summary(a.namespace))
+		networks = append(networks, a.networkSummary(r))
+	}
+
+	if a.isolation != nil {
+		return slices.DeleteFunc(networks, func(n NetworkSummary) bool { return n.Name == "host" }), nil
 	}
 
 	// Add per-service networks for all swarm-managed deployments.
@@ -260,6 +273,10 @@ func (a *KubernetesDockerAdapter) InspectNetwork(ctx context.Context, nameOrID s
 		if n.Name == nameOrID || n.ID == nameOrID {
 			return &n, nil
 		}
+	}
+
+	if a.isolation != nil {
+		return nil, errdefs.NotFound(fmt.Errorf("network %s not found", nameOrID))
 	}
 
 	// Networks created before they were recorded on the namespace are known
@@ -369,7 +386,7 @@ func (a *KubernetesDockerAdapter) InspectNetworkDetail(ctx context.Context, name
 	// Check if this is a per-service network ID (d2k-<namespace>-<service>).
 	// If so, look up the LB Service IP and return it as the IPAM subnet.
 	prefix := "d2k-" + a.namespace + "-"
-	if strings.HasPrefix(nameOrID, prefix) {
+	if a.isolation == nil && strings.HasPrefix(nameOrID, prefix) {
 		serviceName := strings.TrimPrefix(nameOrID, prefix)
 		if serviceName != "" && serviceName != a.namespace {
 			return a.serviceNetworkDetail(ctx, nameOrID, serviceName)
@@ -457,6 +474,10 @@ func (a *KubernetesDockerAdapter) serviceNetworkDetail(ctx context.Context, netw
 // RemoveNetwork removes a d2k-managed network by name or ID.
 // Built-in networks (bridge, host, none) return an error matching Docker behaviour.
 func (a *KubernetesDockerAdapter) RemoveNetwork(ctx context.Context, nameOrID string) error {
+	defer a.lockIsolation()()
+	if a.isolation != nil {
+		return a.removeIsolatedNetwork(ctx, nameOrID)
+	}
 	switch nameOrID {
 	case "bridge", "host", "none":
 		return errdefs.Forbidden(fmt.Errorf("network %q is a pre-defined network and cannot be removed", nameOrID))
@@ -501,6 +522,9 @@ func (a *KubernetesDockerAdapter) networkWarnings(ctx context.Context, names []s
 	for _, r := range records {
 		if slices.Contains(names, r.Name) {
 			for _, w := range r.Warnings {
+				if a.isolation != nil && strings.HasPrefix(w, "internal is not enforced:") {
+					continue
+				}
 				warnings = append(warnings, fmt.Sprintf("network %q: %s", r.Name, w))
 			}
 		}

@@ -282,3 +282,118 @@ func (a *KubernetesDockerAdapter) RunNetworkIsolation(ctx context.Context) {
 		}
 	}
 }
+
+func (a *KubernetesDockerAdapter) NetworkIsolationEnabled() bool {
+	return a.isolation != nil
+}
+
+func (a *KubernetesDockerAdapter) networkSummary(r networkRecord) NetworkSummary {
+	s := r.summary(a.namespace)
+	if a.isolation != nil {
+		s.Internal = r.Internal
+		s.Attachable = r.Attachable
+	}
+	return s
+}
+
+func (a *KubernetesDockerAdapter) removeIsolatedNetwork(ctx context.Context, ref string) error {
+	for _, name := range []string{"bridge", "host", "none", "ingress", a.namespace} {
+		if ref == name || ref == networkIDForName(name, a.namespace) {
+			return errdefs.Forbidden(fmt.Errorf("network %q is predefined", ref))
+		}
+	}
+	records, err := a.networkRecords(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if ref != r.Name && ref != networkIDForName(r.Name, a.namespace) {
+			continue
+		}
+		deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+		if err != nil {
+			return err
+		}
+		for _, d := range deps.Items {
+			names, err := strictIsolationMembership(d)
+			if err != nil {
+				return err
+			}
+			if slices.Contains(names, r.Name) {
+				return errdefs.Forbidden(fmt.Errorf("network %s has attached workloads", r.Name))
+			}
+		}
+		if err := a.deleteIsolationPolicy(ctx, isolationNetworkPolicyName(a.namespace, r.Name)); err != nil {
+			return err
+		}
+		return a.removeNetworks(ctx, func(n networkRecord) bool { return n.Name == r.Name })
+	}
+	return nil
+}
+
+func (a *KubernetesDockerAdapter) changeIsolatedMembership(ctx context.Context, ref, containerRef string, connect bool) error {
+	defer a.lockIsolation()()
+	catalog, err := a.isolationCatalog(ctx)
+	if err != nil {
+		return err
+	}
+	names, err := resolveIsolationNetworks(catalog, a.namespace, []string{ref}, false)
+	if err != nil {
+		return errdefs.InvalidParameter(err)
+	}
+	name := names[0]
+	resolved, err := a.resolveDeploymentName(ctx, containerRef)
+	if err != nil {
+		return err
+	}
+	api := a.client.AppsV1().Deployments(a.namespace)
+	original, err := api.Get(ctx, resolved, metav1GetOptions())
+	if err != nil {
+		return err
+	}
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		d, err := api.Get(ctx, resolved, metav1GetOptions())
+		if err != nil {
+			return err
+		}
+		if d.UID != original.UID || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+			return fmt.Errorf("workload identity changed")
+		}
+		if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
+			return errdefs.Forbidden(fmt.Errorf("change service networks through the service API"))
+		}
+		old, err := strictIsolationMembership(*d)
+		if err != nil {
+			return err
+		}
+		next := slices.Clone(old)
+		if connect {
+			if !slices.Contains(next, name) {
+				next = append(next, name)
+			}
+		} else {
+			next = slices.DeleteFunc(next, func(n string) bool { return n == name })
+		}
+		next, err = resolveIsolationNetworks(catalog, a.namespace, next, false)
+		if err != nil {
+			return errdefs.InvalidParameter(err)
+		}
+		if slices.Equal(old, next) {
+			return nil
+		}
+		if err := a.revokeIsolationMembership(ctx, *d, next); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		d.Annotations[types.AnnotationNetworks] = string(raw)
+		_, err = api.Update(ctx, d, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return a.reconcileIsolationLocked(ctx)
+}
