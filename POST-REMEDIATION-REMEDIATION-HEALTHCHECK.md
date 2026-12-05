@@ -9,17 +9,17 @@
 - Preserve frozen source/review history. No rebases or history rewrites.
 
 ## Status summary
-Open: **14** · In progress: **2** · Fixed: **2** · Accepted with documented limitation: **0**
+Open: **13** · In progress: **2** · Fixed: **3** · Accepted with documented limitation: **0**
 
-Of the 18 frozen findings, 14 remain OPEN, 2 are IN PROGRESS and 2 are FIXED with exact-SHA full Go/race/OCI and live Kubernetes controller proof. Source-level fixes are not promoted to FIXED solely on fake-client tests.
+Of the 18 frozen findings, 13 remain OPEN, 2 are IN PROGRESS and 3 are FIXED on the old baseline with exact-SHA full Go/race/OCI and live Kubernetes controller proof. All require requalification against upstream 1.3.1. Source-level fixes are not promoted to FIXED solely on fake-client tests.
 
 | ID | Severity | Status | Scope |
 |---|---|---|---|
 | HC-PRR-001 | HIGH | FIXED | Kubernetes UID-fenced readiness/status and destructive Pod deletion; red 38466415572, exact-source green focused 38467235235, Kind 38467235234, full 38467235317 |
 | HC-PRR-002 | HIGH | IN PROGRESS | Concurrent replacement slot association and ambiguity |
-| HC-PRR-003 | HIGH | OPEN | Lease release race |
+| HC-PRR-003 | HIGH | IN PROGRESS | Lease release race; unexecuted regression fixture at 67449ca0; repair nested fake-client reactor and formatting before red/green |
 | HC-PRR-004 | MEDIUM | OPEN | Lease loss fencing |
-| HC-PRR-005 | HIGH | IN PROGRESS | Crash-after-delete transaction recovery; new real Kind expired-Lease takeover test at c07df0765c3db85f729c9a20161ef20f2862730e pending validation |
+| HC-PRR-005 | HIGH | FIXED | Old-baseline crash-after-delete slot reservation and recovery; exact-SHA focused 38467703307, Kind 38467703107, full 38467703411 |
 | HC-PRR-006 | MEDIUM | OPEN | Documented exec timeout approximation |
 | HC-PRR-007 | HIGH | OPEN | Lease reacquisition / fail-process lifecycle |
 | HC-PRR-008 | HIGH | OPEN | Invalid health annotation fail closed |
@@ -154,6 +154,13 @@ StatefulSet/per-slot controller design rather than inventing a mapping.
 - New real ReplicaSet/Kind `TestLiveCrashAfterPodDeleteBeforeIntentCommitRecoversSlot` first added in `43ff793d73ba579aea89427fcf68f6485c59886a`; enhanced in `c07df0765c3db85f729c9a20161ef20f2862730e` to leave an abandoned, expired **native Lease** rather than calling graceful release.
 - The test validates new manager/Lease takeover, pending reservation before commit, durable deletion finalization and single replacement task/restart-history attribution.
 - **Validation pending**: Kind [38467703107](https://github.com/Proponent-8247/portainer-d2k/actions/runs/38467703107), focused [38467703307](https://github.com/Proponent-8247/portainer-d2k/actions/runs/38467703307), full [38467703411](https://github.com/Proponent-8247/portainer-d2k/actions/runs/38467703411). Do not close until results and fault-injection coverage are reviewed.
+
+## Recovery reconciliation — 2026-12-05
+
+- HC-PRR-005 **FIXED on the old baseline for the reported slot-poisoning defect**. Recovered exact source `c07df0765c3db85f729c9a20161ef20f2862730e`; focused [38467703307](https://github.com/Proponent-8247/portainer-d2k/actions/runs/38467703307), full [38467703411](https://github.com/Proponent-8247/portainer-d2k/actions/runs/38467703411), and Kind [38467703107](https://github.com/Proponent-8247/portainer-d2k/actions/runs/38467703107) all succeeded. Kind log explicitly shows TestLiveCrashAfterPodDeleteBeforeIntentCommitRecoversSlot PASS (4.22s). The test injects the delete/persistence boundary and expired native Lease, then invokes reconciliation on a second adapter; it does not prove autonomous daemon crash/restart behavior or arbitrary ambiguous API timeout recovery. Those remain separate acceptance gates (including HC-PRR-003/004/007).
+- HC-PRR-003 **IN PROGRESS**. Interrupted HEAD `67449ca0ec8e6c735744090896ac01b69809b36c` added a test only. Full run 38468019141 stopped at gofmt; focused and Kind runs 38468019104/38468019232 exclude that new test. Source audit found the reactor calls its own fake client while client-go holds its mutex; repair fixture before claiming red evidence. No Lease-release product fix yet.
+- Current upstream `302cfa72d7c9f2500d4216f23e381b209a062d82` (1.3.1) is materially different. See `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md`. Old FIXED status preserves historical proof, not acceptance on new upstream. Do not carry these flags into a forward-port without renewed source review and same-SHA validation. Original independent findings remain frozen.
+- Canonical recovery pointer: `RECOVERY_JOURNAL.md`; earlier journal remains historical.
 
 ## Mutation policy
 - One conceptual fix/commit where practical, plus independent ledger checkpoints.
