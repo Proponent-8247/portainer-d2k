@@ -65,7 +65,7 @@ func (a *KubernetesDockerAdapter) configureSwarmHealth(d *appsv1.Deployment, spe
 		if req.Delay != nil {
 			policy.Delay = time.Duration(*req.Delay)
 		}
-		policy.MaxAttempts = uint64(req.MaxAttempts)
+		policy.MaxAttempts = req.MaxAttempts
 		policy.Window = time.Duration(req.Window)
 	}
 	raw, err := json.Marshal(policy)
