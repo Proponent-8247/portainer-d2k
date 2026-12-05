@@ -473,9 +473,6 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 	if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
 		return errdefs.Conflict(fmt.Errorf("cannot stop a container that is managed by swarm: use docker service scale instead"))
 	}
-	if err := a.revokeIsolationMembership(steps, *d, nil); err != nil {
-		return err
-	}
 	if runsAsPod(*d) {
 		return a.stopPod(ctx, d, timeout)
 	}
