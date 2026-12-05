@@ -1,14 +1,16 @@
 # RECOVERY_JOURNAL — D2K upstream compatibility and health-check remediation
 
 ## Current recovery pointer
-- Checkpoint: U1 (2026-12-05)
+- Checkpoint: U2 (2026-12-05)
 - Working branch: `feature/docker-healthchecks-upstream`
-- Recovered HEAD before this journal: `67449ca0ec8e6c735744090896ac01b69809b36c`
+- Reconciled HEAD before this journal: `54a2249cfa90c4d6a0c2a9e97cecdc0193a34f42`
 - Frozen second review source: `96d3f9209ac48dacacb5dd8330e6d86129eb674c`
 - Original upstream merge base: `2508dde0d06476029be6aaee999b01c8262b6cc0`
-- Current upstream audited SHA: `302cfa72d7c9f2500d4216f23e381b209a062d82`
+- Audited upstream SHA / 1.3.1: `302cfa72d7c9f2500d4216f23e381b209a062d82`
 - Last fully validated functional source on old baseline: `c07df0765c3db85f729c9a20161ef20f2862730e`
-- NEXT: finish targeted upstream source/contract audit, reconcile HC-PRR ledger and record upstream porting blockers. Do not rebase or alter release branches.
+- Audit: `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md` at `32a03bca261b2e461f63a062aa561b2b3f6e31b2`
+- Ledger: 13 OPEN / 2 IN PROGRESS (002, 003) / 3 FIXED (001, 005, 017), old baseline only.
+- NEXT: repair HC-PRR-003 fake-client reactor (direct tracker, not recursive fake client) and formatting, reproduce red; implement native Lease UID+resourceVersion preconditions if confirmed. Preserve the narrow invariant and validate on exact old branch; do not merge old implementation into 1.3.1. Forward-port design and full requalification follow.
 
 ## Journal protocol
 This is the canonical current pointer and append-only chronological recovery log. Preserve historical checkpoints; only replace the single pointer above. Earlier R1–R6 entries remain intact in `HEALTHCHECK-RECOVERY-JOURNAL.md`. Findings are authoritative in `POST-REMEDIATION-REMEDIATION-HEALTHCHECK.md` and frozen review in `POST-REMEDIATION-REVIEW-HEALTHCHECK.md`. At each substantive checkpoint record pinned source/base, current branch SHA, validated SHA and exact CI results, coverage/findings, unresolved blockers and precise NEXT. Verify the committed journal from GitHub. Do not equate compile/unit green with positive/adversarial Kubernetes acceptance. Never rewrite published history or push unaccepted work into release branches.
@@ -20,3 +22,10 @@ This is the canonical current pointer and append-only chronological recovery log
 - Upstream advanced five commits: 6901f1f (API 1.52/mTLS major refactor #24), 1fc562e (1.3.0 docs), a3abc4b (#26 security context translation), fcd2399 (#27 Pod Security admission errors), 302cfa7 (#29 retry security update on restart). 147 changed paths; compare summary reports 15,942 additions/1,552 deletions, with some per-file stats omitted/zero due to compare diff limits. Do not interpret those as exact complete line counts.
 - Health branch 216 ahead / 5 behind upstream; fork develop 58 ahead / 5 behind; compact network PR branch 1 ahead / 5 behind; all share original merge base. No open fork PRs.
 - Product changes: NONE — RO upstream compatibility audit. Documentation/journal changes only. Avoid continuing the obsolete health implementation before reviewing new upstream architecture.
+
+## U2 — Upstream compatibility audit completed at targeted scope
+- Audit document commit `32a03bca261b2e461f63a062aa561b2b3f6e31b2`: 147 changed path inventory, 5 upstream commits, 21 health-path and 12 network-path overlaps, source/contract analysis and UP-001–012 applicability findings. This is not exhaustive line-by-line review of every unrelated changed file. Upstream 1.3.1 exact-tag 302cfa72 CI 44244773223 and pre-release 44381898411 succeeded; the PR Buildx path and live corpus gates remain unqualified.
+- Key decision: preserve upstream Docker API 1.52, moby module, zerolog, mTLS, admission, Pod Security and direct-Pod lifecycle; native readiness probes for normal Compose, separately decide precise semantics and Swarm health. Network-isolation feature remains needed, but reconcile to one persistent network-record authority and actual direct/ReplicaSet Pod membership. Do not silently restore old insecure defaults, hostPath behavior, or deployment-only controller assumptions.
+- Rejected namespace Role false lead: named Namespace requests populate Namespace in Kubernetes request parser. Actual scoped authorization still required.
+- Ledger reconciliation commit `54a2249cfa90c4d6a0c2a9e97cecdc0193a34f42`: HC-PRR-005 fixed for old reported slot-poisoning defect with 38467703307 / 38467703107 / 38467703411 exact c07df0765c evidence. HC-PRR-003 in progress, red not yet executed, fixture deadlock risk independently confirmed against client-go v0.35.3 Fake.Invokes lock. Original frozen 18 findings remain intact; all old fixed claims require 1.3.1 requalification.
+- Product changes: NONE during RO audit. Separate next activity is a narrow old-baseline HC-PRR-003 repair, to preserve transferable safety invariant without altering release branches or claiming new upstream validation.
