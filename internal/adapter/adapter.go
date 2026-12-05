@@ -86,6 +86,20 @@ type KubernetesDockerAdapter struct {
 	podSecurity   podSecurityLevel
 	podSecurityMu sync.Mutex
 
+	// Swarm health lifecycle is opt-in; ordinary Docker health uses native probes.
+	healthLifecycleMu sync.Mutex
+	healthMu sync.RWMutex
+	healthStates map[string]*dockerHealthState
+	healthMonitors map[string]*healthMonitorRegistration
+	healthCurrent map[string]healthMonitorOwner
+	healthNextToken uint64
+	healthCancel context.CancelFunc
+	healthExec healthCommandExecFunc
+	healthLeaseID string
+	healthLoopDone chan struct{}
+	healthLeaseDone chan struct{}
+	healthWorkers sync.WaitGroup
+
 	// statsHost caches HostResources for docker stats (statsHostResources).
 	statsHost   hostResources
 	statsHostMu sync.Mutex
