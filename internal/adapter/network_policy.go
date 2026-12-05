@@ -74,7 +74,7 @@ func parseIsolationCIDRs(pods, services, extra string) ([]networkingv1.NetworkPo
 			return slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return p.Addr().Is4() == v4 })
 		}
 		if hasFamily(podRanges) != hasFamily(serviceRanges) {
-			return nil, fmt.Errorf("Pod and Service CIDRs must cover the same address families")
+			return nil, fmt.Errorf("pod and Service CIDRs must cover the same address families")
 		}
 		if !hasFamily(podRanges) {
 			continue
