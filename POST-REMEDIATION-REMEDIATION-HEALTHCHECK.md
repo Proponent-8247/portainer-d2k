@@ -9,15 +9,15 @@
 - Preserve frozen source/review history. No rebases or history rewrites.
 
 ## Status summary
-Open: **13** · In progress: **2** · Fixed: **3** · Accepted with documented limitation: **0**
+Open: **13** · In progress: **1** · Fixed: **4** · Accepted with documented limitation: **0**
 
-Of the 18 frozen findings, 13 remain OPEN, 2 are IN PROGRESS and 3 are FIXED on the old baseline with exact-SHA full Go/race/OCI and live Kubernetes controller proof. All require requalification against upstream 1.3.1. Source-level fixes are not promoted to FIXED solely on fake-client tests.
+Of the 18 frozen findings, 13 remain OPEN, 1 is IN PROGRESS and 4 are FIXED on the old baseline with exact-SHA full Go/race/OCI and live Kubernetes controller proof. All require requalification against upstream 1.3.1. Source-level fixes are not promoted to FIXED solely on fake-client tests.
 
 | ID | Severity | Status | Scope |
 |---|---|---|---|
 | HC-PRR-001 | HIGH | FIXED | Kubernetes UID-fenced readiness/status and destructive Pod deletion; red 38466415572, exact-source green focused 38467235235, Kind 38467235234, full 38467235317 |
 | HC-PRR-002 | HIGH | IN PROGRESS | Concurrent replacement slot association and ambiguity |
-| HC-PRR-003 | HIGH | IN PROGRESS | Lease UID + ResourceVersion fencing at e06f426c; Focused and real Kind adversarial/positive gates PASS; full race gate not yet accepted |
+| HC-PRR-003 | HIGH | FIXED | Old baseline: exact e06f426c focused 47573056682, Kind 47573056646, full 47573056648 all PASS; real API red 47573021000 reproduced successor Lease deletion |
 | HC-PRR-004 | MEDIUM | OPEN | Lease loss fencing |
 | HC-PRR-005 | HIGH | FIXED | Old-baseline crash-after-delete slot reservation and recovery; exact-SHA focused 38467703307, Kind 38467703107, full 38467703411 |
 | HC-PRR-006 | MEDIUM | OPEN | Documented exec timeout approximation |
@@ -175,6 +175,10 @@ StatefulSet/per-slot controller design rather than inventing a mapping.
 - Post-fix exact-source focused [47573056682](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056682) **PASS** and real Kind [47573056646](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056646) **PASS**, including successor protection and legitimate current-owner release. All six live tests passed.
 - Full run [47573056648](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056648): Go formatting, strict tidy, build, unit/integration tests, vet and amd64/arm64 OCI passed; race job remains in progress.
 - Disposition: **IN PROGRESS** on old branch only. Do not close until same-SHA full validation completes successfully. Lease renewal, reacquisition, stale-side-effect fencing and concurrent start remain separate findings; all historical closures require requalification on 1.3.1.
+
+## HC-PRR-003 closure — 2026-12-05
+
+Exact source `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe` passed focused run [47573056682](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056682), all six real-controller cases in [47573056646](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056646), and both jobs in full run [47573056648](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056648), including format, strict tidy, build, tests, vet, race and amd64/arm64 OCI. This supersedes the prior pending-race entry without removing its historical record. Pre-fix focused and real-API RED evidence is recorded above. HC-PRR-003 is FIXED on the old baseline only. No new upstream 1.3.1 qualification is implied. HC-PRR-002 remains IN PROGRESS; 13 findings OPEN.
 
 ## Mutation policy
 - One conceptual fix/commit where practical, plus independent ledger checkpoints.
