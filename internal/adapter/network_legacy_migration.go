@@ -8,6 +8,9 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"slices"
+
+	appsv1 "k8s.io/api/apps/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -139,4 +142,59 @@ func (a *KubernetesDockerAdapter) importLegacyNetworkRecords(ctx context.Context
 	return a.patchNamespace(ctx, func(annotations map[string]string) ([]patchOp, error) {
 		return planLegacyNetworkImport(annotations, cms.Items, a.namespace)
 	})
+}
+
+// MigrateLegacyNetworkIsolation imports the catalog and converts stopped workload metadata.
+// Run only while the old daemon is stopped. Legacy policy removal and activation
+// are separate, operator-reviewed steps; no running workload is modified.
+func (a *KubernetesDockerAdapter) MigrateLegacyNetworkIsolation(ctx context.Context) error {
+	if a.isolation == nil { return fmt.Errorf("migration requires isolation configuration") }
+	defer a.lockIsolation()()
+	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1ListOptions())
+	if err != nil { return err }
+	for _, pod := range pods.Items {
+		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed { return fmt.Errorf("stop managed Pod %q before migration", pod.Name) }
+	}
+	api := a.client.AppsV1().Deployments(a.namespace)
+	deps, err := api.List(ctx, metav1ListOptions())
+	if err != nil { return err }
+	for _, d := range deps.Items {
+		if d.Spec.Replicas == nil || *d.Spec.Replicas != 0 { return fmt.Errorf("scale managed Deployment %q to zero before migration", d.Name) }
+	}
+	if err := a.importLegacyNetworkRecords(ctx); err != nil { return err }
+	catalog, err := a.isolationCatalog(ctx)
+	if err != nil { return err }
+	plans := make([]*appsv1.Deployment, 0, len(deps.Items))
+	for _, d := range deps.Items {
+		next := d.DeepCopy()
+		swarm := d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue
+		var names []string
+		if raw, ok := d.Annotations[legacyNetworkIDsAnnotation]; ok {
+			var refs []string
+			if err := json.Unmarshal([]byte(raw), &refs); err != nil || refs == nil { return fmt.Errorf("invalid legacy membership on %q", d.Name) }
+			names, err = resolveIsolationNetworks(catalog, a.namespace, refs, swarm)
+			if err != nil { return err }
+		} else if d.Annotations[types.AnnotationNetworks] != "" {
+			names, err = strictIsolationMembership(d)
+			if err != nil { return err }
+		} else { return fmt.Errorf("workload %q has no migration-safe membership", d.Name) }
+		if d.Labels[isolationMemberLabel] != "" {
+			current, err := strictIsolationMembership(d)
+			if err != nil || !slices.Equal(current, names) { return fmt.Errorf("conflicting migrated membership on %q", d.Name) }
+			continue
+		}
+		// Ports must be derived from reviewed Service state, not guessed from
+		// a legacy annotation. Refuse implicit publication during conversion.
+		services, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app="+d.Name})
+		if err != nil { return err }
+		for _, service := range services.Items {
+			if service.Spec.Type == corev1.ServiceTypeLoadBalancer || service.Spec.Type == corev1.ServiceTypeNodePort { return fmt.Errorf("review published Service %q before migrating %q", service.Name, d.Name) }
+		}
+		if err := a.prepareIsolationDeployment(ctx, next, names, swarm, nil); err != nil { return err }
+		plans = append(plans, next)
+	}
+	for _, d := range plans {
+		if _, err := api.Update(ctx, d, metav1.UpdateOptions{}); err != nil { return err }
+	}
+	return nil
 }
