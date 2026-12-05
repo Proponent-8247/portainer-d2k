@@ -208,8 +208,10 @@ func containerHealth(d appsv1.Deployment, status *corev1.ContainerStatus, now ti
 	if status.Ready {
 		return &container.Health{Status: container.Healthy}
 	}
-	window := time.Duration(p.InitialDelaySeconds+p.PeriodSeconds*p.FailureThreshold) * time.Second
-	if now.Sub(status.State.Running.StartedAt.Time) < window {
+	// Compare in seconds before multiplying durations: legal int32 probe
+	// values can otherwise overflow both int32 and time.Duration.
+	windowSeconds := int64(p.InitialDelaySeconds) + int64(p.PeriodSeconds)*int64(p.FailureThreshold)
+	if int64(now.Sub(status.State.Running.StartedAt.Time)/time.Second) < windowSeconds {
 		return &container.Health{Status: container.Starting}
 	}
 	return &container.Health{Status: container.Unhealthy, FailingStreak: int(p.FailureThreshold)}

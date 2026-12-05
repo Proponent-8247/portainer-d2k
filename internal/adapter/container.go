@@ -69,7 +69,8 @@ type RunOptions struct {
 	CapDrop     []string
 	Privileged  bool
 	ReadOnly    bool
-	Healthcheck *corev1.Probe // readiness probe; the container's health
+	Healthcheck       *corev1.Probe // readiness probe; the container's health
+	DockerHealthcheck *container.HealthConfig
 	// RestartPolicy is Docker's: "no" and "on-failure" containers run as
 	// pods, "always" and "unless-stopped" ones as Deployment replicas.
 	RestartPolicy string
@@ -144,6 +145,12 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 	}
 	if err := validateContainerName(opts.Name); err != nil {
 		return "", nil, err
+	}
+	if err := validateDockerHealthConfig(opts.DockerHealthcheck); err != nil {
+		return "", nil, err
+	}
+	if opts.DockerHealthcheck != nil {
+		opts.Healthcheck, _ = healthProbe(opts.DockerHealthcheck)
 	}
 	if opts.AutoRemove && opts.RestartPolicy != "" && opts.RestartPolicy != string(container.RestartPolicyDisabled) {
 		return "", nil, errdefs.InvalidParameter(fmt.Errorf("can't create 'AutoRemove' container with restart policy"))
@@ -223,6 +230,9 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		return "", nil, fmt.Errorf("unable to build deployment: %w", err)
 	}
 	deployment.Annotations[types.AnnotationDockerName] = dockerName
+	if err := storeDockerHealthConfig(deployment.Annotations, opts.DockerHealthcheck); err != nil {
+		return "", nil, err
+	}
 	if opts.RestartPolicy != "" {
 		deployment.Annotations[types.AnnotationRestartPolicy] = opts.RestartPolicy
 	}
@@ -487,6 +497,9 @@ func (a *KubernetesDockerAdapter) StartContainer(ctx context.Context, name strin
 	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
 	if err != nil {
 		return fmt.Errorf("unable to get deployment %q: %w", resolved, err)
+	}
+	if err := validateStoredDockerHealth(d); err != nil {
+		return err
 	}
 	// As Docker, change nothing for a container that runs (or restarts).
 	if pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(resolved)); err == nil &&
@@ -1221,7 +1234,7 @@ func deploymentToContainerJSON(d appsv1.Deployment, pods []corev1.Pod, lbIP stri
 			Entrypoint:   spec.Command,
 			Env:          env,
 			Labels:       dockerLabels(d),
-			Healthcheck:  healthConfig(spec.ReadinessProbe),
+			Healthcheck:  deploymentHealthConfig(d),
 		},
 		NetworkSettings: &container.NetworkSettings{
 			Ports:    portMap,

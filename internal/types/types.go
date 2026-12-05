@@ -46,6 +46,10 @@ const (
 	// volume names, as JSON.
 	AnnotationVolumeNames = LabelPrefix + "/volume-names"
 
+	// AnnotationHealthcheck stores the original Docker health configuration,
+	// including values that cannot be round-tripped through a Kubernetes probe.
+	AnnotationHealthcheck = LabelPrefix + "/healthcheck"
+
 	// AnnotationRestartPolicy records the container's Docker restart policy.
 	// Containers with policy "no" or "on-failure" run as pods; others, and
 	// containers created before it was recorded, as Deployment replicas.

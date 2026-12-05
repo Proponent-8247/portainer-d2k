@@ -111,6 +111,7 @@ func RunOptionsFromRequest(name string, req container.CreateRequest) (RunOptions
 	warnings = append(warnings, hostWarnings...)
 
 	var healthWarnings []string
+	opts.DockerHealthcheck = cfg.Healthcheck
 	opts.Healthcheck, healthWarnings = healthProbe(cfg.Healthcheck)
 	warnings = append(warnings, healthWarnings...)
 
@@ -465,6 +466,9 @@ const (
 func healthProbe(h *container.HealthConfig) (*corev1.Probe, []string) {
 	if h == nil {
 		return nil, nil
+	}
+	if err := validateDockerHealthConfig(h); err != nil {
+		return nil, []string{err.Error()}
 	}
 	var command []string
 	switch {
