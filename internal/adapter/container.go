@@ -69,6 +69,7 @@ type RunOptions struct {
 	CapDrop     []string
 	Privileged  bool
 	ReadOnly    bool
+
 	Healthcheck       *corev1.Probe // readiness probe; the container's health
 	DockerHealthcheck *container.HealthConfig
 	// RestartPolicy is Docker's: "no" and "on-failure" containers run as
