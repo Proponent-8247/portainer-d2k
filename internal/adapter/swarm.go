@@ -24,12 +24,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/rs/zerolog/log"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -233,6 +235,8 @@ type swarmServiceSpec struct {
 			Env     []string `json:"Env"`
 			Dir     string   `json:"Dir"`
 			User    string   `json:"User"`
+
+			Healthcheck *container.HealthConfig `json:"Healthcheck"`
 			// Secrets injected as volume mounts at /run/secrets/<target>
 			Secrets []struct {
 				File struct {
@@ -284,6 +288,7 @@ type swarmServiceSpec struct {
 			Condition   string `json:"Condition"` // none | on-failure | any
 			Delay       int64  `json:"Delay"`
 			MaxAttempts int64  `json:"MaxAttempts"`
+			Window      int64  `json:"Window"`
 		} `json:"RestartPolicy"`
 		Placement struct {
 			Constraints []string `json:"Constraints"` // e.g. "node.role == worker"
@@ -329,6 +334,14 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	var warnings []string
 
 	cs := spec.TaskTemplate.ContainerSpec
+	if err := validateDockerHealthConfig(cs.Healthcheck); err != nil {
+		return nil, err
+	}
+	if err := validateSwarmServiceSpec(spec); err != nil {
+		return nil, err
+	}
+	probe, healthWarnings := healthProbe(cs.Healthcheck)
+	warnings = append(warnings, healthWarnings...)
 
 	// --- replicas ---
 	replicas := int32(1)
@@ -336,7 +349,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		// Global mode = DaemonSet. We don't translate DaemonSets - warn and
 		// treat as replicated with 1 replica so the service still comes up.
 		log.Warn().Str("context", "KubernetesAdapter").Any("service", name).Msg("Global mode service requested; d2k does not support DaemonSet translation, deploying as replicated with 1 replica")
-	} else if spec.Mode.Replicated != nil && spec.Mode.Replicated.Replicas > 0 {
+	} else if spec.Mode.Replicated != nil {
 		replicas = int32(spec.Mode.Replicated.Replicas)
 	}
 
@@ -654,11 +667,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	if stack, ok := spec.Labels["com.docker.stack.namespace"]; ok {
 		baseLabels[types.LabelSwarmStack] = stack
 	}
-	for k, v := range spec.Labels {
-		if clean, ok := sanitiseLabelValue(v); ok {
-			baseLabels[k] = clean
-		}
-	}
+	addDockerLabels(baseLabels, spec.Labels)
 
 	// --- detect dnsrr / host-port mode ---
 	// Triggered by either:
@@ -757,6 +766,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 							VolumeMounts:    volumeMounts,
 							Ports:           hostPorts,
 							ImagePullPolicy: corev1.PullAlways,
+							ReadinessProbe:  probe,
 						},
 					},
 				},
@@ -769,6 +779,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		deployment.Spec.Template.Labels[types.LabelSwarmStack] = stack
 	}
 
+	if err := storeDockerHealthConfig(deployment.Annotations, cs.Healthcheck); err != nil {
+		return nil, err
+	}
 	admissionWarnings, err := a.checkAdmission(ctx, name, deployment.Spec.Template)
 	if err != nil {
 		return nil, err
@@ -1038,44 +1051,23 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 		return errdefs.NotFound(fmt.Errorf("service %q not found", id))
 	}
 
-	// Apply updates - only patch the fields the spec carries.
-	cs := spec.TaskTemplate.ContainerSpec
-	if cs.Image != "" {
-		target.Spec.Template.Spec.Containers[0].Image = cs.Image
-		target.Annotations[types.AnnotationImageRef] = cs.Image
+	if err := validateSwarmServiceSpec(spec); err != nil {
+		return err
 	}
-
-	if len(cs.Env) > 0 {
-		var envVars []corev1.EnvVar
-		for _, e := range cs.Env {
-			parts := strings.SplitN(e, "=", 2)
-			if len(parts) == 2 {
-				envVars = append(envVars, corev1.EnvVar{Name: parts[0], Value: parts[1]})
-			}
-		}
-		target.Spec.Template.Spec.Containers[0].Env = envVars
+	if err := validateDockerHealthConfig(spec.TaskTemplate.ContainerSpec.Healthcheck); err != nil {
+		return err
 	}
-
-	if spec.Mode.Replicated != nil && spec.Mode.Replicated.Replicas >= 0 {
-		r := int32(spec.Mode.Replicated.Replicas)
-		target.Spec.Replicas = &r
-		// Cache desired replica count in annotation so ServiceInspect returns
-		// the correct value immediately, before Kubernetes propagates the update.
-		// Note: 0 is valid here — scale-to-zero is an explicit user action.
-		target.Annotations["d2k.portainer.io/desired-replicas"] = fmt.Sprintf("%d", r)
-	}
-
-	// Don't set any update annotations - let task polling drive convergence.
-	// Kubernetes reconciles the scale immediately, so all pods will be
-	// running by the time the CLI polls tasks. The progress loop exits
-	// naturally once running == replicas.
-	if target.Annotations == nil {
-		target.Annotations = map[string]string{}
-	}
-	delete(target.Annotations, "d2k.portainer.io/update-in-progress")
-	delete(target.Annotations, "d2k.portainer.io/update-requested")
-
+	originalUID := target.UID
 	for attempt := 0; attempt < 5; attempt++ {
+		if target.UID != originalUID || target.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+			return errdefs.Conflict(fmt.Errorf("service %q changed identity during update", id))
+		}
+		if err := applySwarmServiceUpdate(target, spec); err != nil {
+			return err
+		}
+		if _, err := a.checkAdmission(ctx, target.Name, target.Spec.Template); err != nil {
+			return err
+		}
 		_, err = a.client.AppsV1().Deployments(a.namespace).Update(ctx, target, metav1.UpdateOptions{})
 		if err == nil {
 			return nil
@@ -1083,7 +1075,6 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 		if !errors.IsConflict(err) {
 			return fmt.Errorf("unable to update service %q: %w", id, err)
 		}
-		// Re-fetch on conflict and re-apply.
 		fresh, getErr := a.client.AppsV1().Deployments(a.namespace).Get(ctx, target.Name, metav1.GetOptions{})
 		if getErr != nil {
 			return getErr
@@ -1104,7 +1095,7 @@ func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id str
 	for _, d := range deps.Items {
 		if matchesServiceID(d, id) {
 			// Delete the Deployment.
-			if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{}); err != nil {
+			if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID}}); err != nil {
 				return err
 			}
 			// Delete the DNS and LB Services, which carry this service's label.
@@ -1115,7 +1106,7 @@ func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id str
 			})
 			if err == nil {
 				for _, s := range svcs.Items {
-					_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{})
+					_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID}})
 				}
 			}
 			return nil
@@ -1292,8 +1283,8 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 		})
 
 		// Determine desired replica count.
-		desired := dep.Status.Replicas
-		if dep.Spec.Replicas != nil && *dep.Spec.Replicas > desired {
+		desired := int32(1)
+		if dep.Spec.Replicas != nil {
 			desired = *dep.Spec.Replicas
 		}
 
@@ -1323,10 +1314,18 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 			sorted := make([]corev1.Pod, len(pods.Items))
 			copy(sorted, pods.Items)
 			sort.Slice(sorted, func(i, j int) bool {
+				if sorted[i].CreationTimestamp.Equal(&sorted[j].CreationTimestamp) {
+					return sorted[i].UID < sorted[j].UID
+				}
 				return sorted[i].CreationTimestamp.Before(&sorted[j].CreationTimestamp)
 			})
-			for i, p := range sorted {
-				podsBySlot[int32(i+1)] = p
+			var slot int32
+			for _, p := range sorted {
+				if p.DeletionTimestamp != nil {
+					continue
+				}
+				slot++
+				podsBySlot[slot] = p
 			}
 		}
 
@@ -1928,8 +1927,9 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 			"Labels": serviceSpecLabels(d.Labels),
 			"TaskTemplate": map[string]any{
 				"ContainerSpec": map[string]any{
-					"Image": image,
-					"Env":   envSlice,
+					"Image":       image,
+					"Env":         envSlice,
+					"Healthcheck": deploymentHealthConfig(d),
 				},
 				// Networks: Portainer reads TaskTemplate.Networks to populate the
 				// "Networks" panel in the service detail view.
@@ -2178,34 +2178,36 @@ func (a *KubernetesDockerAdapter) swarmServiceEndpointSpec(ctx context.Context, 
 // Docker ID of the task's container: d2k lists a service's pods as one
 // container, its Deployment's.
 func kubePodToSwarmTask(p corev1.Pod, serviceID string, nodeSwarmID string, slot int, containerID string) map[string]any {
-	// Map pod phase + container readiness to a Swarm task state.
-	// Only report "running" when the pod is Running AND at least one
-	// container is ready - otherwise the CLI progress loop won't advance.
+	// Only the task's container may establish task readiness. A healthy
+	// injected sidecar is not evidence that the service itself is healthy.
 	state := "preparing"
+	target := p.Labels[types.LabelSwarmService]
+	if target == "" {
+		target = p.Labels["app"]
+	}
+	if target == "" && len(p.Spec.Containers) == 1 {
+		target = p.Spec.Containers[0].Name
+	}
+	var taskStatus *corev1.ContainerStatus
+	for i := range p.Status.ContainerStatuses {
+		if p.Status.ContainerStatuses[i].Name == target {
+			taskStatus = &p.Status.ContainerStatuses[i]
+			break
+		}
+	}
 	switch p.Status.Phase {
 	case corev1.PodRunning:
-		// If ContainerStatuses is empty the pod just started and status
-		// hasn't populated yet - treat as running so the CLI doesn't stall.
-		if len(p.Status.ContainerStatuses) == 0 {
+		state = "starting"
+		if taskStatus != nil && taskStatus.Ready && taskStatus.State.Running != nil {
 			state = "running"
-		} else {
-			ready := false
-			for _, cs := range p.Status.ContainerStatuses {
-				if cs.Ready {
-					ready = true
-					break
-				}
-			}
-			if ready {
-				state = "running"
-			} else {
-				state = "starting"
-			}
 		}
 	case corev1.PodFailed:
 		state = "failed"
 	case corev1.PodSucceeded:
 		state = "complete"
+	}
+	if p.DeletionTimestamp != nil {
+		state = "shutdown"
 	}
 
 	// ContainerStatus for docker service ps error column.
@@ -2215,8 +2217,8 @@ func kubePodToSwarmTask(p corev1.Pod, serviceID string, nodeSwarmID string, slot
 		"ExitCode":    0,
 	}
 	statusErr := p.Status.Message
-	if len(p.Status.ContainerStatuses) > 0 {
-		cs := p.Status.ContainerStatuses[0]
+	if taskStatus != nil {
+		cs := *taskStatus
 		if cs.State.Terminated != nil {
 			containerStatus["ExitCode"] = cs.State.Terminated.ExitCode
 			statusErr = cs.State.Terminated.Message
@@ -2504,4 +2506,59 @@ func sanitiseResourceName(name string) string {
 // intstrPtr returns a pointer to an IntOrString, needed for RollingUpdate fields.
 func intstrPtr(v intstr.IntOrString) *intstr.IntOrString {
 	return &v
+}
+
+func validateSwarmServiceSpec(spec swarmServiceSpec) error {
+	if spec.Mode.Replicated != nil && (spec.Mode.Replicated.Replicas < 0 || spec.Mode.Replicated.Replicas > math.MaxInt32) {
+		return errdefs.InvalidParameter(fmt.Errorf("replicas must be between 0 and %d", math.MaxInt32))
+	}
+	policy := spec.TaskTemplate.RestartPolicy
+	if policy.Delay < 0 || policy.MaxAttempts < 0 || policy.Window < 0 {
+		return errdefs.InvalidParameter(fmt.Errorf("restart policy values cannot be negative"))
+	}
+	switch policy.Condition {
+	case "", "any", "none", "on-failure":
+		return nil
+	default:
+		return errdefs.InvalidParameter(fmt.Errorf("invalid restart condition %q", policy.Condition))
+	}
+}
+
+// applySwarmServiceUpdate is replayed against the latest resource version,
+// never against a snapshot of an earlier service generation.
+func applySwarmServiceUpdate(target *appsv1.Deployment, spec swarmServiceSpec) error {
+	if len(target.Spec.Template.Spec.Containers) == 0 {
+		return errdefs.InvalidParameter(fmt.Errorf("service has no container"))
+	}
+	if target.Annotations == nil {
+		target.Annotations = map[string]string{}
+	}
+	cs := spec.TaskTemplate.ContainerSpec
+	c := &target.Spec.Template.Spec.Containers[0]
+	if cs.Image != "" {
+		c.Image = cs.Image
+		target.Annotations[types.AnnotationImageRef] = cs.Image
+	}
+	if cs.Env != nil {
+		c.Env = nil
+		for _, e := range cs.Env {
+			if k, v, ok := strings.Cut(e, "="); ok {
+				c.Env = append(c.Env, corev1.EnvVar{Name: k, Value: v})
+			}
+		}
+	}
+	if cs.Healthcheck != nil {
+		if err := storeDockerHealthConfig(target.Annotations, cs.Healthcheck); err != nil {
+			return err
+		}
+		c.ReadinessProbe, _ = healthProbe(cs.Healthcheck)
+	}
+	if spec.Mode.Replicated != nil {
+		r := int32(spec.Mode.Replicated.Replicas)
+		target.Spec.Replicas = &r
+		target.Annotations["d2k.portainer.io/desired-replicas"] = fmt.Sprintf("%d", r)
+	}
+	delete(target.Annotations, "d2k.portainer.io/update-in-progress")
+	delete(target.Annotations, "d2k.portainer.io/update-requested")
+	return nil
 }
