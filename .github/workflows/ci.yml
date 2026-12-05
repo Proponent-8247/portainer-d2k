@@ -79,9 +79,7 @@ jobs:
       - name: "[preparation] verify go mod tidy"
         run: |
           go mod tidy
-          if ! git diff --exit-code go.mod go.sum > /dev/null 2>&1; then
-            echo "::warning::go.mod or go.sum is out of date — please run 'go mod tidy' locally and commit the changes"
-          fi
+          git diff --exit-code -- go.mod go.sum
 
       - name: "[preparation] set up qemu"
         uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
@@ -93,6 +91,7 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
+          context: .
           push: false
           load: false
           platforms: linux/amd64,linux/arm64
