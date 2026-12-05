@@ -1,15 +1,17 @@
 # RECOVERY_JOURNAL — D2K upstream compatibility and health-check remediation
 
 ## Current recovery pointer
-- Checkpoint: U3 (2026-12-05)
+- Checkpoint: U4 (2026-12-05)
 - Working branch: `feature/docker-healthchecks-upstream`
-- Latest functional/test source: `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`
+- Latest functional/test source AND fully validated old-baseline SHA: `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`
+- Pre-checkpoint ledger commit: `76e6b61a3e650840cf33dc34aa480befde025da4` (documentation only)
 - Frozen second review source: `96d3f9209ac48dacacb5dd8330e6d86129eb674c`
 - Original upstream merge base: `2508dde0d06476029be6aaee999b01c8262b6cc0`
 - Audited upstream SHA / 1.3.1: `302cfa72d7c9f2500d4216f23e381b209a062d82`
-- Last fully validated functional source on old baseline: `c07df0765c3db85f729c9a20161ef20f2862730e`
-- Ledger: 13 OPEN / 2 IN PROGRESS (002, 003) / 3 FIXED (001, 005, 017), old baseline only.
-- NEXT: inspect exact-source focused 47573056682, Kind 47573056646, full 47573056648; also inspect pre-fix real Kind 47573021000 for actual red evidence. Close 003 only if positive/adversarial real API and strict full gates pass. Preserve audit decision to forward-port independently to 1.3.1.
+- Upstream compatibility audit: `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md` (initial 32a03bca, addendum 2c838758)
+- Ledger: 13 OPEN / 1 IN PROGRESS (002) / 4 FIXED (001, 003, 005, 017), old baseline only.
+- Validation: focused 47573056682, six-case live Kind 47573056646, full Go/race and dual-arch OCI 47573056648 ALL PASS at exact functional SHA above.
+- NEXT: recheck upstream head and preserve old source/ledger. Prepare independent forward-port of network isolation on 1.3.1, reconcile network-record persistence, direct and ReplicaSet Pod ownership, authorization and native DNS; review UP-001–012 and upstream API/security contracts before implementing. Then port only remaining necessary Docker health/Swarm semantics, carrying forward Lease fencing and lifecycle acceptance evidence. Reproduce and qualify findings on new baseline; do not inherit old fixed statuses without proof. HC-PRR-002 architecture decision and remaining 13 open findings remain unresolved. Do not rewrite published history or mutate release branches.
 
 ## Journal protocol
 This is the canonical current pointer and append-only chronological recovery log. Preserve historical checkpoints; only replace the single pointer above. Earlier R1–R6 entries remain intact in `HEALTHCHECK-RECOVERY-JOURNAL.md`. Findings are authoritative in `POST-REMEDIATION-REMEDIATION-HEALTHCHECK.md` and frozen review in `POST-REMEDIATION-REVIEW-HEALTHCHECK.md`. At each substantive checkpoint record pinned source/base, current branch SHA, validated SHA and exact CI results, coverage/findings, unresolved blockers and precise NEXT. Verify the committed journal from GitHub. Do not equate compile/unit green with positive/adversarial Kubernetes acceptance. Never rewrite published history or push unaccepted work into release branches.
@@ -35,3 +37,10 @@ This is the canonical current pointer and append-only chronological recovery log
 - Real Kubernetes API interleaving/positive release test in `d2086723820a348dd568bdb0fa7b9d1a180e0b6b`: HTTP transport hook updates holder and ResourceVersion between ownership GET and DELETE, then verifies new holder survives and can release normally. Real pre-fix Kind 47573021000 pending.
 - Product fix `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`: releaseHealthManagerLease uses the observed native Lease UID AND ResourceVersion delete preconditions. Conflict must not be retried as unconditional deletion. This is a narrow old-baseline continuation, not a merge or forward-port.
 - Exact-source validation started: focused 47573056682, Kind 47573056646, full 47573056648. Pending at this checkpoint, no acceptance assumed. Health and network forward-port to 1.3.1 still not implemented.
+
+## U4 — Exact-source acceptance and recovery closure
+- Real pre-fix Kind 47573021000 reproduced successor Lease deletion in TestLiveLeaseHandoffPreservesSuccessor (404 on successor GET), not just fixture/format failure. The five pre-existing live cases passed.
+- Exact post-fix e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe focused 47573056682 PASS (11 selected regressions and format); Kind 47573056646 PASS (all six cases, including adversarial takeover and legitimate Lease release). Full 47573056648 completed SUCCESS in both jobs: formatting, strict tidy, build, unit/integration, vet, race, amd64/arm64 OCI.
+- Closure committed to remediation ledger at 76e6b61a3e650840cf33dc34aa480befde025da4. HC-PRR-003 is FIXED on old baseline only. Frozen 18 findings remain preserved. HC-PRR-002 IN PROGRESS; 13 OPEN; 4 FIXED. Audit addendum 2c8387583e6468f1db3b8779934443648e381aa3 covers reuse of upstream test/e2e corpus and migration/security acceptance.
+- No upstream forward-port, branch synchronization, release mutation, or upstream PR submission performed. Upstream 1.3.1 native CI success is not qualification of our features. Targeted changed-path inventory and high-risk contract/source audit completed, not exhaustive line-by-line review of all 147 paths.
+- Recovery journal and ledger are append-only in history, with one replaceable pointer. Next stage must retain upstream 1.3.1 improvements rather than transplant old feature implementation wholesale.
