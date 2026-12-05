@@ -1,17 +1,17 @@
 # RECOVERY_JOURNAL — D2K upstream compatibility and health-check remediation
 
 ## Current recovery pointer
-- Checkpoint: U4 (2026-12-05)
+- Checkpoint: U5 (2026-12-05)
 - Working branch: `feature/docker-healthchecks-upstream`
 - Latest functional/test source AND fully validated old-baseline SHA: `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`
-- Pre-checkpoint ledger commit: `76e6b61a3e650840cf33dc34aa480befde025da4` (documentation only)
+- Pre-checkpoint audit commit: `8eb7f3daa357f7691b76db06e98ddc5987c0ed9d` (documentation only)
 - Frozen second review source: `96d3f9209ac48dacacb5dd8330e6d86129eb674c`
 - Original upstream merge base: `2508dde0d06476029be6aaee999b01c8262b6cc0`
 - Audited upstream SHA / 1.3.1: `302cfa72d7c9f2500d4216f23e381b209a062d82`
-- Upstream compatibility audit: `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md` (initial 32a03bca, addendum 2c838758)
+- Audits: `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md` (UP-001–012); `WHOLE-BRANCH-UPSTREAM-AUDIT-2026-12-05.md` (BA-001–015, full branch/CI inventory and source-level findings)
 - Ledger: 13 OPEN / 1 IN PROGRESS (002) / 4 FIXED (001, 003, 005, 017), old baseline only.
-- Validation: focused 47573056682, six-case live Kind 47573056646, full Go/race and dual-arch OCI 47573056648 ALL PASS at exact functional SHA above.
-- NEXT: recheck upstream head and preserve old source/ledger. Prepare independent forward-port of network isolation on 1.3.1, reconcile network-record persistence, direct and ReplicaSet Pod ownership, authorization and native DNS; review UP-001–012 and upstream API/security contracts before implementing. Then port only remaining necessary Docker health/Swarm semantics, carrying forward Lease fencing and lifecycle acceptance evidence. Reproduce and qualify findings on new baseline; do not inherit old fixed statuses without proof. HC-PRR-002 architecture decision and remaining 13 open findings remain unresolved. Do not rewrite published history or mutate release branches.
+- Validation: focused 47573056682, six-case live Kind 47573056646, full Go/race and dual-arch OCI 47573056648 ALL PASS at exact functional SHA above; reverified U5.
+- NEXT: verify durable audit and continue expanded source/test audit, starting upstream container/swarm/events/logs/translate and storage/API lifecycle, then deployment/release/security/corpus coverage. Resolve audit document factual errors if found. Verify registry digest and rulesets; independently reproduce new BA source hypotheses in isolated tests. Once audit complete, forward-port network first on 1.3.1 using compact 26a3ba20 protections, preserve fork-specific kit publishing separately; then native-first health/Swarm. No wholesale merge or release mutation. No runtime closure without exact-SHA live evidence.
 
 ## Journal protocol
 This is the canonical current pointer and append-only chronological recovery log. Preserve historical checkpoints; only replace the single pointer above. Earlier R1–R6 entries remain intact in `HEALTHCHECK-RECOVERY-JOURNAL.md`. Findings are authoritative in `POST-REMEDIATION-REMEDIATION-HEALTHCHECK.md` and frozen review in `POST-REMEDIATION-REVIEW-HEALTHCHECK.md`. At each substantive checkpoint record pinned source/base, current branch SHA, validated SHA and exact CI results, coverage/findings, unresolved blockers and precise NEXT. Verify the committed journal from GitHub. Do not equate compile/unit green with positive/adversarial Kubernetes acceptance. Never rewrite published history or push unaccepted work into release branches.
@@ -44,3 +44,8 @@ This is the canonical current pointer and append-only chronological recovery log
 - Closure committed to remediation ledger at 76e6b61a3e650840cf33dc34aa480befde025da4. HC-PRR-003 is FIXED on old baseline only. Frozen 18 findings remain preserved. HC-PRR-002 IN PROGRESS; 13 OPEN; 4 FIXED. Audit addendum 2c8387583e6468f1db3b8779934443648e381aa3 covers reuse of upstream test/e2e corpus and migration/security acceptance.
 - No upstream forward-port, branch synchronization, release mutation, or upstream PR submission performed. Upstream 1.3.1 native CI success is not qualification of our features. Targeted changed-path inventory and high-risk contract/source audit completed, not exhaustive line-by-line review of all 147 paths.
 - Recovery journal and ledger are append-only in history, with one replaceable pointer. Next stage must retain upstream 1.3.1 improvements rather than transplant old feature implementation wholesale.
+
+## U5 — Whole-branch reconciliation and expanded upstream review
+- Recovered U4; independently enumerated all 14 fork and 3 upstream branches, exact tips, both-direction ancestry, recursive file tree equality for duplicate/snapshot refs, and current release/PR state. All 14 fork branches remain five behind 1.3.1; health and network diverge at 2508dde0. Two network submission refs are identical file trees; compact 26a3ba20 retains safety checks absent from develop. Five CI base refs identical and three historical validation refs workflow-only differences.
+- Audit document committed at 8eb7f3daa357f7691b76db06e98ddc5987c0ed9d. BA-001–015 source/contract findings, no new live reproductions. Exact-head CI rechecked, including develop GHCR publish success and legacy publisher credential failures, compact network PR green Go/OCI but no Cilium evidence, health functional SHA green and docs-only subsequent delta. Original HC ledger unchanged.
+- Product changes NONE; no release, merge, branch deletion or submission. Full branch inventory completed, not exhaustive code audit or new runtime qualification. Continue from NEXT above. Preserve all historical evidence and requalify against current upstream.
