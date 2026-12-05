@@ -77,7 +77,7 @@ func storeDockerHealthConfig(annotations map[string]string, h *container.HealthC
 		}
 	}
 	if total > 256*1024 {
-		return errdefs.InvalidParameter(fmt.Errorf("Docker health configuration exceeds Kubernetes annotation size limit"))
+		return errdefs.InvalidParameter(fmt.Errorf("docker health configuration exceeds Kubernetes annotation size limit"))
 	}
 	annotations[types.AnnotationHealthcheck] = string(raw)
 	return nil
