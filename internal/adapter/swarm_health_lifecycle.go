@@ -181,7 +181,9 @@ func (a *KubernetesDockerAdapter) saveSwarmHealthLifecycleState(
 	state *swarmHealthLifecycleState,
 	cm *corev1.ConfigMap,
 ) (*corev1.ConfigMap, error) {
-	if err := a.checkHealthLease(ctx); err != nil { return nil, err }
+	if err := a.checkHealthLease(ctx); err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return nil, err
@@ -190,8 +192,8 @@ func (a *KubernetesDockerAdapter) saveSwarmHealthLifecycleState(
 	if cm == nil {
 		created, err := a.client.CoreV1().ConfigMaps(a.namespace).Create(ctx, &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: a.namespace,
+				Name:            name,
+				Namespace:       a.namespace,
 				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&deployment, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
 				Labels: map[string]string{
 					types.LabelManagedBy:      types.LabelManagedByValue,
@@ -703,7 +705,9 @@ func (a *KubernetesDockerAdapter) reconcileSwarmHealthLifecycle(ctx context.Cont
 
 	var firstErr error
 	for _, deployment := range deployments.Items {
-		if !swarmHealthGateEnabled(deployment.Spec.Template.Spec) { continue }
+		if !swarmHealthGateEnabled(deployment.Spec.Template.Spec) {
+			continue
+		}
 		pods, err := a.ownedSwarmPods(ctx, deployment)
 		if err != nil {
 			if firstErr == nil {

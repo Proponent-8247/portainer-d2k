@@ -199,7 +199,11 @@ func (a *KubernetesDockerAdapter) releaseHealthManagerLease(ctx context.Context)
 
 // checkHealthLease fences controller mutations. The empty identity is used by isolated unit tests only.
 func (a *KubernetesDockerAdapter) checkHealthLease(ctx context.Context) error {
-	if err := ctx.Err(); err != nil { return err }
-	if a.healthLeaseID == "" { return nil }
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.healthLeaseID == "" {
+		return nil
+	}
 	return a.healthManagerLeaseOwned(ctx)
 }
