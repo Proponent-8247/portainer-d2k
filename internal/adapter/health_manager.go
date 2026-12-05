@@ -806,3 +806,10 @@ func deploymentHealthEnabled(deployment appsv1.Deployment) bool {
 	hc, err := readDockerHealthConfig(&deployment)
 	return err == nil && healthcheckEnabled(hc)
 }
+
+// HealthManagerDone closes when the controller loop exits, including lease loss.
+func (a *KubernetesDockerAdapter) HealthManagerDone() <-chan struct{} {
+	a.healthLifecycleMu.Lock()
+	defer a.healthLifecycleMu.Unlock()
+	return a.healthLoopDone
+}

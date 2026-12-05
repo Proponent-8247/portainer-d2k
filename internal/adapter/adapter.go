@@ -87,6 +87,7 @@ type KubernetesDockerAdapter struct {
 	podSecurityMu sync.Mutex
 
 	// Swarm health lifecycle is opt-in; ordinary Docker health uses native probes.
+	swarmHealthController bool
 	healthLifecycleMu sync.Mutex
 	healthMu sync.RWMutex
 	healthStates map[string]*dockerHealthState
@@ -155,6 +156,7 @@ func NewKubernetesDockerAdapter(opts *Options) (*KubernetesDockerAdapter, error)
 	a.clusterDomain = clusterDomain
 	a.startWait = startWaitTimeout
 	a.dryRunPod = dryRunPod
+	a.swarmHealthController = opts.Config.SwarmHealthController
 	return a, nil
 }
 

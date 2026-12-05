@@ -142,6 +142,24 @@ func serve() {
 		serverCfg.CertPEM, serverCfg.KeyPEM, serverCfg.CAPEM = material.Cert, material.Key, material.CA
 	}
 
+	if cfg.SwarmHealthController {
+		if !cfg.SwarmMode {
+			log.Fatal().Msg("Swarm health controller requires Swarm mode")
+		}
+		if err := a.StartHealthManager(ctx); err != nil {
+			log.Fatal().Err(err).Msg("Unable to start Swarm health controller")
+		}
+		defer a.StopHealthManager()
+		go func() {
+			select {
+			case <-ctx.Done():
+			case <-a.HealthManagerDone():
+				if ctx.Err() == nil {
+					log.Fatal().Msg("Swarm health controller lost leadership")
+				}
+			}
+		}()
+	}
 	handler := router.New(a, cfg.Namespace, cfg.SwarmMode)
 	err = server.Run(ctx, serverCfg, handler)
 	if err != nil {

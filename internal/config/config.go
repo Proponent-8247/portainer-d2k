@@ -45,6 +45,9 @@ type Config struct {
 	// Provided via D2K_SWARM_MODE env var, defaults to false.
 	SwarmMode bool `env:"D2K_SWARM_MODE,default=false"`
 
+	// SwarmHealthController enables the experimental exact-timing Swarm lifecycle.
+	SwarmHealthController bool `env:"D2K_SWARM_HEALTH_CONTROLLER,default=false"`
+
 	// Insecure serves the Docker API over plain TCP on Port, without TLS or
 	// client authentication. By default d2k requires mutual TLS on TLSPort and
 	// refuses to start without its certificates.

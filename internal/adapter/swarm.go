@@ -284,9 +284,9 @@ type swarmServiceSpec struct {
 				MemoryBytes int64 `json:"MemoryBytes"`
 			} `json:"Reservations"`
 		} `json:"Resources"`
-		RestartPolicy struct {
+		RestartPolicy *struct {
 			Condition   string `json:"Condition"` // none | on-failure | any
-			Delay       int64  `json:"Delay"`
+			Delay       *int64 `json:"Delay"`
 			MaxAttempts int64  `json:"MaxAttempts"`
 			Window      int64  `json:"Window"`
 		} `json:"RestartPolicy"`
@@ -782,6 +782,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	if err := storeDockerHealthConfig(deployment.Annotations, cs.Healthcheck); err != nil {
 		return nil, err
 	}
+	if err := a.configureSwarmHealth(deployment, spec); err != nil {
+		return nil, err
+	}
 	admissionWarnings, err := a.checkAdmission(ctx, name, deployment.Spec.Template)
 	if err != nil {
 		return nil, err
@@ -803,6 +806,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			if existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 				return nil, errdefs.Conflict(fmt.Errorf("name %q conflicts with an existing object", spec.Name))
 			}
+			deployment.UID = existing.UID
 			deployment.ResourceVersion = existing.ResourceVersion
 			// Preserve the stable swarm service ID annotation from the existing deployment.
 			if existing.Annotations[types.AnnotationSwarmServiceID] != "" {
@@ -1065,6 +1069,9 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 		if err := applySwarmServiceUpdate(target, spec); err != nil {
 			return err
 		}
+		if err := a.configureSwarmHealth(target, spec); err != nil {
+			return err
+		}
 		if _, err := a.checkAdmission(ctx, target.Name, target.Spec.Template); err != nil {
 			return err
 		}
@@ -1282,6 +1289,12 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 			LabelSelector: fmt.Sprintf("app=%s,%s=%s", dep.Name, types.LabelSwarmManagedBy, types.LabelSwarmManagedByValue),
 		})
 
+		if a.swarmHealthController && swarmHealthGateEnabled(dep.Spec.Template.Spec) {
+			pods, podErr = a.ownedSwarmPods(ctx, dep)
+		}
+		if podErr != nil {
+			return nil, podErr
+		}
 		// Determine desired replica count.
 		desired := int32(1)
 		if dep.Spec.Replicas != nil {
@@ -1330,10 +1343,31 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 		}
 
 		// Return one task per desired slot: real pod if available, synthetic otherwise.
+		var lifecycle *swarmHealthLifecycleState
+		if a.swarmHealthController && swarmHealthGateEnabled(dep.Spec.Template.Spec) {
+			var err error
+			lifecycle, _, err = a.loadSwarmHealthLifecycleState(ctx, dep)
+			if err != nil {
+				return nil, err
+			}
+			podsBySlot = map[int32]corev1.Pod{}
+			for _, pod := range pods.Items {
+				slot := lifecycle.slotForPodUID(string(pod.UID))
+				if slot != nil && pod.DeletionTimestamp == nil {
+					podsBySlot[int32(slot.Slot)] = pod
+				}
+			}
+		}
 		for slot := int32(1); slot <= desired; slot++ {
 			if p, ok := podsBySlot[slot]; ok {
 				nodeID := nodeSwarmIDs[p.Spec.NodeName]
-				result = append(result, kubePodToSwarmTask(p, svcID, nodeID, int(slot), containerID(dep.UID)))
+				task := kubePodToSwarmTask(p, svcID, nodeID, int(slot), containerID(dep.UID))
+				if lifecycle != nil {
+					if saved := lifecycle.Slots[slotKey(int(slot))]; saved != nil && saved.CurrentTaskID != "" {
+						task["ID"] = saved.CurrentTaskID
+					}
+				}
+				result = append(result, task)
 			} else {
 				// Pod not yet scheduled - synthesise a preparing task.
 				result = append(result, map[string]any{
@@ -1379,6 +1413,18 @@ func (a *KubernetesDockerAdapter) nodeNameToSwarmID(ctx context.Context) (map[st
 
 // SwarmInspectTask returns a single Pod as a Swarm task.
 func (a *KubernetesDockerAdapter) SwarmInspectTask(ctx context.Context, id string) (map[string]any, error) {
+	if a.swarmHealthController {
+		tasks, err := a.SwarmListTasks(ctx, "", "")
+		if err != nil {
+			return nil, err
+		}
+		for _, task := range tasks {
+			if task["ID"] == id {
+				return task, nil
+			}
+		}
+		return nil, errdefs.NotFound(fmt.Errorf("task %q not found", id))
+	}
 	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
 	})
@@ -2198,7 +2244,7 @@ func kubePodToSwarmTask(p corev1.Pod, serviceID string, nodeSwarmID string, slot
 	switch p.Status.Phase {
 	case corev1.PodRunning:
 		state = "starting"
-		if taskStatus != nil && taskStatus.Ready && taskStatus.State.Running != nil {
+		if taskStatus != nil && taskStatus.Ready && taskStatus.State.Running != nil && (!swarmHealthGateEnabled(p.Spec) || podHealthConditionReady(p)) {
 			state = "running"
 		}
 	case corev1.PodFailed:
@@ -2513,7 +2559,10 @@ func validateSwarmServiceSpec(spec swarmServiceSpec) error {
 		return errdefs.InvalidParameter(fmt.Errorf("replicas must be between 0 and %d", math.MaxInt32))
 	}
 	policy := spec.TaskTemplate.RestartPolicy
-	if policy.Delay < 0 || policy.MaxAttempts < 0 || policy.Window < 0 {
+	if policy == nil {
+		return nil
+	}
+	if (policy.Delay != nil && *policy.Delay < 0) || policy.MaxAttempts < 0 || policy.Window < 0 {
 		return errdefs.InvalidParameter(fmt.Errorf("restart policy values cannot be negative"))
 	}
 	switch policy.Condition {
