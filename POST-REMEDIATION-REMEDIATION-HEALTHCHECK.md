@@ -17,7 +17,7 @@ Of the 18 frozen findings, 13 remain OPEN, 2 are IN PROGRESS and 3 are FIXED on 
 |---|---|---|---|
 | HC-PRR-001 | HIGH | FIXED | Kubernetes UID-fenced readiness/status and destructive Pod deletion; red 38466415572, exact-source green focused 38467235235, Kind 38467235234, full 38467235317 |
 | HC-PRR-002 | HIGH | IN PROGRESS | Concurrent replacement slot association and ambiguity |
-| HC-PRR-003 | HIGH | IN PROGRESS | Lease release race; unexecuted regression fixture at 67449ca0; repair nested fake-client reactor and formatting before red/green |
+| HC-PRR-003 | HIGH | IN PROGRESS | Lease release UID + ResourceVersion fencing at e06f426c; behavioral RED 47572905278, focused GREEN 47573056682; real API and full gates pending |
 | HC-PRR-004 | MEDIUM | OPEN | Lease loss fencing |
 | HC-PRR-005 | HIGH | FIXED | Old-baseline crash-after-delete slot reservation and recovery; exact-SHA focused 38467703307, Kind 38467703107, full 38467703411 |
 | HC-PRR-006 | MEDIUM | OPEN | Documented exec timeout approximation |
@@ -161,6 +161,13 @@ StatefulSet/per-slot controller design rather than inventing a mapping.
 - HC-PRR-003 **IN PROGRESS**. Interrupted HEAD `67449ca0ec8e6c735744090896ac01b69809b36c` added a test only. Full run 38468019141 stopped at gofmt; focused and Kind runs 38468019104/38468019232 exclude that new test. Source audit found the reactor calls its own fake client while client-go holds its mutex; repair fixture before claiming red evidence. No Lease-release product fix yet.
 - Current upstream `302cfa72d7c9f2500d4216f23e381b209a062d82` (1.3.1) is materially different. See `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md`. Old FIXED status preserves historical proof, not acceptance on new upstream. Do not carry these flags into a forward-port without renewed source review and same-SHA validation. Original independent findings remain frozen.
 - Canonical recovery pointer: `RECOVERY_JOURNAL.md`; earlier journal remains historical.
+
+## HC-PRR-003 — resumed Lease release fencing, 2026-12-05
+
+- Repaired interrupted deadlocking regression fixture and selected it in focused CI at `72b68cc8fd62bf2c543c87d70d6c6a071a7c125a`. Exact behavioral RED [47572905278](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47572905278): missing UID/resourceVersion preconditions allowed former manager to delete successor's Lease.
+- Added real Kubernetes API interleaving test at `d2086723820a348dd568bdb0fa7b9d1a180e0b6b` (`TestLiveLeaseHandoffPreservesSuccessor`): transport hook updates the holder between release GET and DELETE; verifies successor remains and legitimate release succeeds. Pre-fix Kind [47573021000](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573021000) pending.
+- Native Lease delete fencing fix `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe` supplies both observed UID and ResourceVersion; no unconditional retry. Focused [47573056682](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056682) SUCCESS, includes intended regression PASS and gofmt. Exact-source Kind [47573056646](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056646) and full [47573056648](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47573056648) pending at this entry.
+- Retain IN PROGRESS until real API adversarial and positive acceptance plus strict full gates pass. This is isolated old-baseline remediation; requalification on current upstream remains mandatory.
 
 ## Mutation policy
 - One conceptual fix/commit where practical, plus independent ledger checkpoints.
