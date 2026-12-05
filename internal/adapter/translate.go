@@ -43,7 +43,7 @@ var (
 
 // RunOptionsFromRequest translates a Docker container create request into
 // RunOptions. The warnings name every setting d2k cannot honour.
-func RunOptionsFromRequest(name string, req container.CreateRequest) (RunOptions, []string) {
+func RunOptionsFromRequest(name string, req container.CreateRequest, isolation ...bool) (RunOptions, []string) {
 	cfg := container.Config{}
 	if req.Config != nil {
 		cfg = *req.Config
@@ -143,7 +143,10 @@ func RunOptionsFromRequest(name string, req container.CreateRequest) (RunOptions
 		warnings = append(warnings, fmt.Sprintf("cgroup namespace mode %q is not supported by d2k: each pod has its own cgroup namespace", host.CgroupnsMode))
 	}
 
-	switch mode := string(host.NetworkMode); {
+	opts.NetworkMode = string(host.NetworkMode)
+	switch mode := opts.NetworkMode; {
+	case mode == "none" && len(isolation) > 0 && isolation[0]:
+		opts.Networks = []string{"none"}
 	case mode == "host" || mode == "none" || strings.HasPrefix(mode, "container:"):
 		warnings = append(warnings, fmt.Sprintf("network mode %q is not supported by d2k: the container joins the namespace network", mode))
 	case mode != "" && mode != "default" && mode != "bridge":

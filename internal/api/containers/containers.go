@@ -234,7 +234,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		httputils.WriteError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %s", err))
 		return
 	}
-	opts, ignored := adapter.RunOptionsFromRequest(name, req)
+	opts, ignored := adapter.RunOptionsFromRequest(name, req, h.adapter.NetworkIsolationEnabled())
 	if platform := r.URL.Query().Get("platform"); platform != "" {
 		ignored = append(ignored, fmt.Sprintf("platform %q ignored: the node's container runtime picks the image platform", platform))
 	}

@@ -133,6 +133,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		Driver:         body.Driver,
 		Labels:         body.Labels,
 		Internal:       body.Internal,
+		Attachable:     body.Attachable,
 		EnableIPv6:     body.EnableIPv6 != nil && *body.EnableIPv6,
 		DisableIPv4:    body.EnableIPv4 != nil && !*body.EnableIPv4,
 		IPAMConfigured: body.IPAM != nil && len(body.IPAM.Config) > 0,

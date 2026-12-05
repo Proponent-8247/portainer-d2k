@@ -86,6 +86,9 @@ type KubernetesDockerAdapter struct {
 	podSecurity   podSecurityLevel
 	podSecurityMu sync.Mutex
 
+	// isolation is nil in the default, flat-network mode.
+	isolation *networkIsolationController
+
 	// Swarm health lifecycle is opt-in; ordinary Docker health uses native probes.
 	swarmHealthController bool
 	healthLifecycleMu     sync.Mutex
@@ -157,6 +160,13 @@ func NewKubernetesDockerAdapter(opts *Options) (*KubernetesDockerAdapter, error)
 	a.startWait = startWaitTimeout
 	a.dryRunPod = dryRunPod
 	a.swarmHealthController = opts.Config.SwarmHealthController
+	if opts.Config.NetworkIsolation {
+		world, err := parseIsolationCIDRs(opts.Config.PodCIDRs, opts.Config.ServiceCIDRs, opts.Config.NetworkExcludedCIDRs)
+		if err != nil {
+			return nil, err
+		}
+		a.isolation = &networkIsolationController{world: world}
+	}
 	return a, nil
 }
 

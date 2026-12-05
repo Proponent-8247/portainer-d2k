@@ -36,12 +36,26 @@ func (a *KubernetesDockerAdapter) networkRecords(ctx context.Context) ([]network
 	if err != nil {
 		return nil, fmt.Errorf("unable to read the networks of namespace %q: %w", a.namespace, err)
 	}
+	return parseNetworkRecords(ns.Annotations)
+}
+
+// parseNetworkRecords rejects malformed or mis-keyed state rather than
+// silently losing a network. Isolation must never infer an allow rule from
+// an incomplete inventory.
+func parseNetworkRecords(annotations map[string]string) ([]networkRecord, error) {
 	var records []networkRecord
-	for key, value := range ns.Annotations {
-		var r networkRecord
-		if strings.HasPrefix(key, types.AnnotationNetworkPrefix) && json.Unmarshal([]byte(value), &r) == nil {
-			records = append(records, r)
+	for key, value := range annotations {
+		if !strings.HasPrefix(key, types.AnnotationNetworkPrefix) {
+			continue
 		}
+		var r networkRecord
+		if err := json.Unmarshal([]byte(value), &r); err != nil {
+			return nil, fmt.Errorf("invalid network record %q: %w", key, err)
+		}
+		if strings.TrimSpace(r.Name) == "" || key != networkAnnotation(r.Name) {
+			return nil, fmt.Errorf("network record %q does not match its name", key)
+		}
+		records = append(records, r)
 	}
 	return records, nil
 }
@@ -55,6 +69,9 @@ func (a *KubernetesDockerAdapter) recordNetwork(ctx context.Context, r networkRe
 		return err
 	}
 	return a.patchNamespace(ctx, func(annotations map[string]string) ([]patchOp, error) {
+		if _, err := parseNetworkRecords(annotations); err != nil {
+			return nil, err
+		}
 		key := networkAnnotation(r.Name)
 		if _, exists := annotations[key]; exists {
 			return nil, errdefs.Conflict(fmt.Errorf("network with name %s already exists", r.Name))
@@ -69,11 +86,14 @@ func (a *KubernetesDockerAdapter) recordNetwork(ctx context.Context, r networkRe
 // removeNetworks deletes the records of the networks that match.
 func (a *KubernetesDockerAdapter) removeNetworks(ctx context.Context, match func(networkRecord) bool) error {
 	return a.patchNamespace(ctx, func(annotations map[string]string) ([]patchOp, error) {
+		records, err := parseNetworkRecords(annotations)
+		if err != nil {
+			return nil, err
+		}
 		var ops []patchOp
-		for key, value := range annotations {
-			var r networkRecord
-			if strings.HasPrefix(key, types.AnnotationNetworkPrefix) && json.Unmarshal([]byte(value), &r) == nil && match(r) {
-				ops = append(ops, patchOp{Op: "remove", Path: "/metadata/annotations/" + jsonPointerEscape(key)})
+		for _, r := range records {
+			if match(r) {
+				ops = append(ops, patchOp{Op: "remove", Path: "/metadata/annotations/" + jsonPointerEscape(networkAnnotation(r.Name))})
 			}
 		}
 		return ops, nil

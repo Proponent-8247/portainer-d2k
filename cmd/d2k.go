@@ -104,6 +104,13 @@ func serve() {
 	}
 	log.Info().Str("context", "Startup").Str("namespace", cfg.Namespace).Msg("Connected to Kubernetes namespace")
 
+	// A development candidate must never advertise enforced network isolation
+	// before Swarm integration, ownership fencing and live CNI acceptance are
+	// complete. Keep the flat-mode default usable while the port is reviewed.
+	if cfg.NetworkIsolation {
+		log.Fatal().Str("context", "Startup").Msg("network isolation forward-port is not yet qualified; refusing to serve an unenforced endpoint")
+	}
+
 	// Containers and volumes an earlier d2k release created: record what
 	// this release reads. A failure leaves them as they are; d2k still runs.
 	if err := a.MigrateLegacyObjects(ctx, cfg.SwarmMode); err != nil {

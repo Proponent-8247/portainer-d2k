@@ -38,6 +38,13 @@ type Config struct {
 	// Provided via D2K_GPU_RESOURCE_NAME env var, empty by default.
 	GPUResourceName string `env:"D2K_GPU_RESOURCE_NAME"`
 
+	// NetworkIsolation enables native Kubernetes NetworkPolicy enforcement.
+	// This requires an enforcing CNI and explicit cluster CIDRs.
+	NetworkIsolation     bool   `env:"D2K_NETWORK_ISOLATION,default=false"`
+	PodCIDRs             string `env:"D2K_POD_CIDRS"`
+	ServiceCIDRs         string `env:"D2K_SERVICE_CIDRS"`
+	NetworkExcludedCIDRs string `env:"D2K_NETWORK_EXCLUDED_CIDRS"`
+
 	// SwarmMode enables the Docker Swarm API surface in addition to the standard
 	// Docker Engine API. When true, d2k also handles /swarm, /nodes, /services,
 	// /tasks, /secrets, and /configs endpoints, translating Swarm operations to

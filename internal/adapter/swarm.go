@@ -223,11 +223,18 @@ func (a *KubernetesDockerAdapter) SwarmUpdateNode(ctx context.Context, id string
 // swarmServiceSpec is the subset of the Docker Swarm ServiceSpec that d2k translates.
 // Only fields that map cleanly to Kubernetes primitives are handled; the rest are
 // silently ignored to maintain wire compatibility with existing toolchains.
+type swarmNetworkAttachment struct {
+	Target  string   `json:"Target"`
+	Aliases []string `json:"Aliases"`
+}
+
 type swarmServiceSpec struct {
-	Name   string            `json:"Name"`
-	Labels map[string]string `json:"Labels"`
+	Networks []swarmNetworkAttachment `json:"Networks"`
+	Name     string                   `json:"Name"`
+	Labels   map[string]string        `json:"Labels"`
 
 	TaskTemplate struct {
+		Networks      []swarmNetworkAttachment `json:"Networks"`
 		ContainerSpec struct {
 			Image   string   `json:"Image"`
 			Command []string `json:"Command"`
@@ -321,6 +328,10 @@ type swarmServiceSpec struct {
 // SwarmCreateService translates a Swarm ServiceSpec into a Kubernetes Deployment
 // plus a LoadBalancer Service if ports are published.
 func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body io.Reader) (map[string]any, error) {
+	defer a.lockIsolation()()
+	if err := a.reconcileIsolationLocked(ctx); err != nil {
+		return nil, err
+	}
 	var spec swarmServiceSpec
 	if err := json.NewDecoder(body).Decode(&spec); err != nil {
 		return nil, errdefs.InvalidParameter(fmt.Errorf("invalid service spec: %w", err))
@@ -785,6 +796,18 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	if err := a.configureSwarmHealth(deployment, spec); err != nil {
 		return nil, err
 	}
+	if a.isolation != nil {
+		if isDNSRR {
+			return nil, errdefs.InvalidParameter(fmt.Errorf("dnsrr and host publication cannot be isolated"))
+		}
+		ports, err := swarmIsolationPorts(spec)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.prepareIsolationDeployment(ctx, deployment, swarmNetworkRefs(spec), true, ports); err != nil {
+			return nil, err
+		}
+	}
 	admissionWarnings, err := a.checkAdmission(ctx, name, deployment.Spec.Template)
 	if err != nil {
 		return nil, err
@@ -806,6 +829,23 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			if existing.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 				return nil, errdefs.Conflict(fmt.Errorf("name %q conflicts with an existing object", spec.Name))
 			}
+			if a.isolation != nil {
+				if existing.Labels[isolationMemberLabel] == "" {
+					return nil, errdefs.Conflict(fmt.Errorf("existing service must be migrated before redeployment"))
+				}
+				if existing.Annotations[isolationPublishedAnnotation] != deployment.Annotations[isolationPublishedAnnotation] {
+					return nil, errdefs.Conflict(fmt.Errorf("changing published ports requires service recreation in isolation mode"))
+				}
+				remaining, err := strictIsolationMembership(*deployment)
+				if err != nil {
+					return nil, err
+				}
+				if err := a.revokeIsolationMembership(ctx, *existing, remaining); err != nil {
+					return nil, err
+				}
+				deployment.Labels[isolationMemberLabel] = existing.Labels[isolationMemberLabel]
+				deployment.Spec.Template.Labels[isolationMemberLabel] = existing.Labels[isolationMemberLabel]
+			}
 			deployment.UID = existing.UID
 			deployment.ResourceVersion = existing.ResourceVersion
 			// Preserve the stable swarm service ID annotation from the existing deployment.
@@ -815,6 +855,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			updated, updateErr := a.client.AppsV1().Deployments(a.namespace).Update(ctx, deployment, metav1.UpdateOptions{})
 			if updateErr != nil {
 				return nil, fmt.Errorf("unable to update existing service %q: %w", name, updateErr)
+			}
+			if err := a.reconcileIsolationLocked(ctx); err != nil {
+				return nil, err
 			}
 			serviceID := updated.Annotations[types.AnnotationSwarmServiceID]
 			if serviceID == "" {
@@ -872,7 +915,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	// headless Services are allowed without ports and still register the DNS
 	// name so short-name resolution (e.g. "redis") works from other pods.
 	clusterSvcSpec := corev1.ServiceSpec{
-		Selector: map[string]string{"app": name},
+		Selector: a.swarmIsolationSelector(name, deployment.Labels[isolationMemberLabel]),
 		Ports:    clusterIPPorts,
 	}
 	if len(clusterIPPorts) == 0 {
@@ -945,7 +988,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 				},
 				Spec: corev1.ServiceSpec{
 					Type:     corev1.ServiceTypeLoadBalancer,
-					Selector: map[string]string{"app": name},
+					Selector: a.swarmIsolationSelector(name, deployment.Labels[isolationMemberLabel]),
 					Ports:    lbPorts,
 				},
 			}
@@ -955,6 +998,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		}
 	}
 
+	if err := a.reconcileIsolationLocked(ctx); err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"ID":       serviceID,
 		"Warnings": warnings,
@@ -1031,6 +1077,7 @@ func (a *KubernetesDockerAdapter) SwarmInspectService(ctx context.Context, id st
 // Docker CLI sends the full ServiceSpec on every update (same as kubectl apply).
 // The version query param is advisory only - we don't enforce it but we don't reject it.
 func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id string, body io.Reader) error {
+	defer a.lockIsolation()()
 	var spec swarmServiceSpec
 	if err := json.NewDecoder(body).Decode(&spec); err != nil {
 		return errdefs.InvalidParameter(fmt.Errorf("invalid service update spec: %w", err))
@@ -1075,9 +1122,14 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 		if _, err := a.checkAdmission(ctx, target.Name, target.Spec.Template); err != nil {
 			return err
 		}
+		if a.isolation != nil {
+			if err := a.updateSwarmIsolation(ctx, target, spec); err != nil {
+				return err
+			}
+		}
 		_, err = a.client.AppsV1().Deployments(a.namespace).Update(ctx, target, metav1.UpdateOptions{})
 		if err == nil {
-			return nil
+			return a.reconcileIsolationLocked(ctx)
 		}
 		if !errors.IsConflict(err) {
 			return fmt.Errorf("unable to update service %q: %w", id, err)
@@ -1093,6 +1145,7 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 
 // SwarmDeleteService removes the Deployment and any associated k8s Service.
 func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id string) error {
+	defer a.lockIsolation()()
 	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: types.LabelSwarmManagedBy + "=" + types.LabelSwarmManagedByValue,
 	})
@@ -1101,6 +1154,9 @@ func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id str
 	}
 	for _, d := range deps.Items {
 		if matchesServiceID(d, id) {
+			if err := a.revokeIsolationMembership(ctx, d, nil); err != nil {
+				return err
+			}
 			// Delete the Deployment.
 			if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID}}); err != nil {
 				return err
@@ -1113,10 +1169,13 @@ func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id str
 			})
 			if err == nil {
 				for _, s := range svcs.Items {
+					if a.isolation != nil && s.Labels[isolationMemberLabel] != d.Labels[isolationMemberLabel] {
+						continue
+					}
 					_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID}})
 				}
 			}
-			return nil
+			return a.reconcileIsolationLocked(ctx)
 		}
 	}
 	return errdefs.NotFound(fmt.Errorf("service %q not found", id))
@@ -1715,6 +1774,15 @@ func (a *KubernetesDockerAdapter) SwarmDeleteStack(ctx context.Context, stackNam
 		return fmt.Errorf("unable to list deployments for stack %q: %w", stackName, err)
 	}
 	for _, d := range deps.Items {
+		if a.isolation != nil {
+			if d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+				continue
+			}
+			if err := a.SwarmDeleteService(ctx, serviceSwarmID(d)); err != nil {
+				return err
+			}
+			continue
+		}
 		_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{})
 		_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, serviceName(d.Name)+"-lb", metav1.DeleteOptions{})
 		// DNS service is registered under the bare name for stack services.
@@ -1750,6 +1818,20 @@ func (a *KubernetesDockerAdapter) SwarmDeleteStack(ctx context.Context, stackNam
 	// Delete the networks belonging to this stack.
 	// Stack networks follow the "<stack>_<network>" naming convention.
 	// We match by the com.docker.compose.project label stored at create time.
+	if a.isolation != nil {
+		records, err := a.networkRecords(ctx)
+		if err != nil {
+			return err
+		}
+		for _, r := range records {
+			if r.Labels["com.docker.compose.project"] == stackName {
+				if err := a.RemoveNetwork(ctx, r.Name); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	return a.removeNetworks(ctx, func(r networkRecord) bool {
 		return r.Labels["com.docker.compose.project"] == stackName
 	})
@@ -1979,9 +2061,7 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 				},
 				// Networks: Portainer reads TaskTemplate.Networks to populate the
 				// "Networks" panel in the service detail view.
-				"Networks": []map[string]any{
-					{"Target": networkIDForName(d.Name, a.namespace), "Aliases": []string{d.Name}},
-				},
+				"Networks": a.swarmIsolationNetworkView(d),
 			},
 			"Mode": map[string]any{
 				"Replicated": map[string]any{
@@ -1989,9 +2069,7 @@ func (a *KubernetesDockerAdapter) deploymentToSwarmService(ctx context.Context, 
 				},
 			},
 			// Networks at the service spec level — also read by some Portainer versions.
-			"Networks": []map[string]any{
-				{"Target": networkIDForName(d.Name, a.namespace), "Aliases": []string{d.Name}},
-			},
+			"Networks": a.swarmIsolationNetworkView(d),
 			// EndpointSpec.Ports: Portainer service detail reads this to render
 			// the "Published ports" panel. Populated from the LB Service if present.
 			"EndpointSpec": a.swarmServiceEndpointSpec(ctx, d.Name),
