@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"testing"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -35,7 +36,10 @@ func TestHealthManagerLeaseReleaseCannotDeleteSuccessor(t *testing.T) {
 	}
 
 	called := false
-	a.client.(*fake.Clientset).Fake.PrependReactor("delete", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+	client := a.client.(*fake.Clientset)
+	tracker := client.Tracker()
+	leases := coordinationv1.SchemeGroupVersion.WithResource("leases")
+	client.Fake.PrependReactor("delete", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		called = true
 		options := action.(k8stesting.DeleteAction).GetDeleteOptions()
 		if options.Preconditions == nil ||
@@ -46,14 +50,17 @@ func TestHealthManagerLeaseReleaseCannotDeleteSuccessor(t *testing.T) {
 
 		// Simulate manager B acquiring/updating the same Lease resource after
 		// A's prior ownership GET, but before A's DELETE reaches the API.
-		updated, err := a.client.CoordinationV1().Leases(a.namespace).Get(ctx, healthManagerLeaseName, metav1.GetOptions{})
+		// Fake.Invokes holds its mutex across the reactor. Access the
+		// tracker directly, never recursively invoke a client method here.
+		obj, err := tracker.Get(leases, a.namespace, healthManagerLeaseName)
 		if err != nil {
 			return true, nil, err
 		}
+		updated := obj.(*coordinationv1.Lease).DeepCopy()
 		holder := "manager-b"
 		updated.Spec.HolderIdentity = &holder
 		updated.ResourceVersion = "version-b"
-		if _, err := a.client.CoordinationV1().Leases(a.namespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		if err := tracker.Update(leases, updated, a.namespace); err != nil {
 			return true, nil, err
 		}
 
