@@ -55,6 +55,8 @@ type RunOptions struct {
 	Aliases []string
 	// Networks are the names of the Docker networks the container joins.
 	Networks []string
+	// NetworkMode preserves unsupported modes so isolation can reject them.
+	NetworkMode string
 
 	WorkingDir  string
 	Tty         bool
@@ -139,6 +141,18 @@ func validateContainerName(name string) error {
 // CreateContainer implements docker run: creates a Deployment and, where
 // required, a Service in the target namespace.
 func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunOptions) (string, []string, error) {
+	defer a.lockIsolation()()
+	if a.isolation != nil {
+		if opts.NetworkMode == "host" || strings.HasPrefix(opts.NetworkMode, "container:") {
+			return "", nil, errdefs.InvalidParameter(fmt.Errorf("network mode %q cannot be isolated", opts.NetworkMode))
+		}
+		if opts.NetworkMode == "none" && len(opts.Networks) == 0 {
+			opts.Networks = []string{"none"}
+		}
+		if err := a.reconcileIsolationLocked(ctx); err != nil {
+			return "", nil, err
+		}
+	}
 	if opts.Name == "" {
 		return "", nil, errdefs.InvalidParameter(fmt.Errorf("container name is required"))
 	}
@@ -266,6 +280,17 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 	}
 	warnings = append(warnings, ignoredAliases(opts.Aliases, dockerName, service)...)
 
+	if a.isolation != nil {
+		var ports []isolationPort
+		if kind != portmapper.NoService {
+			for _, m := range uniqueContainerPorts(mappings) {
+				ports = append(ports, isolationPort{Protocol: corev1.Protocol(m.Protocol), Port: int32(m.ContainerPort)})
+			}
+		}
+		if err := a.prepareIsolationDeployment(ctx, deployment, opts.Networks, false, ports); err != nil {
+			return "", nil, err
+		}
+	}
 	admissionWarnings, err := a.checkAdmission(ctx, opts.Name, deployment.Spec.Template)
 	if err != nil {
 		return "", nil, err
@@ -315,6 +340,10 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		// A failing healthcheck must not take the container out of service.
 		PublishNotReadyAddresses: true,
 	}
+	if a.isolation != nil {
+		clusterSpec.Selector[types.LabelManagedBy] = types.LabelManagedByValue
+		clusterSpec.Selector[isolationMemberLabel] = created.Labels[isolationMemberLabel]
+	}
 	if len(clusterPorts) == 0 {
 		clusterSpec.ClusterIP = "None"
 	} else {
@@ -346,6 +375,10 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		if svcErr != nil {
 			return "", nil, fmt.Errorf("unable to build service: %w", svcErr)
 		}
+		if a.isolation != nil {
+			svc.Spec.Selector[types.LabelManagedBy] = types.LabelManagedByValue
+			svc.Spec.Selector[isolationMemberLabel] = created.Labels[isolationMemberLabel]
+		}
 		if _, svcErr = a.client.CoreV1().Services(a.namespace).Create(ctx, svc, metav1.CreateOptions{}); svcErr != nil {
 			// Roll back the Deployment and ClusterIP service so we don't leave orphans.
 			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{})
@@ -363,6 +396,14 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		}
 	}
 
+	if err := a.reconcileIsolationLocked(ctx); err != nil {
+		// A newly created container has no running pods. Remove its record
+		// only if it still has the identity we just created.
+		_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, created.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID}})
+		a.deleteOwnService(ctx, serviceName(created.Name), created.Name)
+		a.deleteOwnService(ctx, publishedServiceName(created.Name), created.Name)
+		return "", nil, fmt.Errorf("unable to reconcile container network: %w", err)
+	}
 	return containerID(created.UID), warnings, nil
 }
 
@@ -426,10 +467,16 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 		return err
 	}
 	d, getErr := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
-	if getErr == nil && d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
+	if getErr != nil {
+		return getErr
+	}
+	if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
 		return errdefs.Conflict(fmt.Errorf("cannot stop a container that is managed by swarm: use docker service scale instead"))
 	}
-	if getErr == nil && runsAsPod(*d) {
+	if err := a.revokeIsolationMembership(steps, *d, nil); err != nil {
+		return err
+	}
+	if runsAsPod(*d) {
 		return a.stopPod(ctx, d, timeout)
 	}
 	if getErr == nil && (d.Spec.Replicas == nil || *d.Spec.Replicas == 0) {
@@ -480,6 +527,12 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 // StartContainer implements docker start: it runs a pod for a container that
 // runs once, and scales the Deployment back to 1 replica otherwise.
 func (a *KubernetesDockerAdapter) StartContainer(ctx context.Context, name string) error {
+	unlock := a.lockIsolation()
+	err := a.reconcileIsolationLocked(ctx)
+	unlock()
+	if err != nil {
+		return err
+	}
 	resolved, err := a.resolveDeploymentName(ctx, name)
 	if err != nil {
 		return err
@@ -607,6 +660,7 @@ func (a *KubernetesDockerAdapter) RestartContainer(ctx context.Context, name str
 // RemoveContainer implements docker rm: deletes the Deployment and its associated Service (if any).
 // Returns an error if the Deployment is managed by the Swarm layer — use docker service rm instead.
 func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name string) error {
+	defer a.lockIsolation()()
 	resolved, err := a.resolveDeploymentName(ctx, name)
 	if err != nil {
 		return err
@@ -626,7 +680,7 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 		a.killRunOncePods(steps, resolved)
 	}
 
-	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{}); err != nil {
+	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID}}); err != nil {
 		return fmt.Errorf("unable to delete deployment %q: %w", resolved, err)
 	}
 
@@ -635,7 +689,7 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	a.deleteOwnService(steps, publishedServiceName(resolved), resolved)
 
 	a.killPods(ctx, resolved)
-	return nil
+	return a.reconcileIsolationLocked(steps)
 }
 
 // killRunOncePods deletes a run-once container's pods with a 1 s grace
@@ -1708,6 +1762,9 @@ func containerMounts(d appsv1.Deployment) []container.MountPoint {
 // ConnectNetwork records that a container joined (or left) a network. The
 // namespace network is flat, so only the reported attachment changes.
 func (a *KubernetesDockerAdapter) ConnectNetwork(ctx context.Context, networkNameOrID, containerNameOrID string, connect bool) error {
+	if a.isolation != nil {
+		return a.changeIsolatedMembership(ctx, networkNameOrID, containerNameOrID, connect)
+	}
 	resolved, err := a.resolveDeploymentName(ctx, containerNameOrID)
 	if err != nil {
 		return err
