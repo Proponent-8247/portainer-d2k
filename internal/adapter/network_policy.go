@@ -284,10 +284,7 @@ func compileIsolationPolicies(namespace string, records []networkRecord, deploym
 		if err != nil {
 			return nil, err
 		}
-		if len(ports) > 0 {
-			if len(names) == 0 || slices.Contains(names, "none") {
-				return nil, fmt.Errorf("workload %q publishes ports without a network", d.Name)
-			}
+		if len(ports) > 0 && len(names) != 0 && !slices.Contains(names, "none") {
 			name := isolationPublishedPolicyName(token)
 			desired[name] = isolationPolicy(namespace, name, networkingv1.NetworkPolicySpec{
 				PodSelector: isolationSelector([]string{token}),

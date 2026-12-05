@@ -86,6 +86,9 @@ type KubernetesDockerAdapter struct {
 	podSecurity   podSecurityLevel
 	podSecurityMu sync.Mutex
 
+	// isolation is nil in the default, flat-network mode.
+	isolation *networkIsolationController
+
 	// statsHost caches HostResources for docker stats (statsHostResources).
 	statsHost   hostResources
 	statsHostMu sync.Mutex
@@ -141,6 +144,13 @@ func NewKubernetesDockerAdapter(opts *Options) (*KubernetesDockerAdapter, error)
 	a.clusterDomain = clusterDomain
 	a.startWait = startWaitTimeout
 	a.dryRunPod = dryRunPod
+	if opts.Config.NetworkIsolation {
+		world, err := parseIsolationCIDRs(opts.Config.PodCIDRs, opts.Config.ServiceCIDRs, opts.Config.NetworkExcludedCIDRs)
+		if err != nil {
+			return nil, err
+		}
+		a.isolation = &networkIsolationController{world: world}
+	}
 	return a, nil
 }
 
