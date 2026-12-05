@@ -44,6 +44,10 @@ type networkRecord struct {
 	Name   string            `json:"name"`
 	Driver string            `json:"driver,omitempty"`
 	Labels map[string]string `json:"labels,omitempty"`
+	// Preserve requested options even while the flat-network backend cannot
+	// enforce them. The isolation backend can later use the same record.
+	Internal   bool `json:"internal,omitempty"`
+	Attachable bool `json:"attachable,omitempty"`
 	// Warnings name the options the network was created with that d2k
 	// cannot honour, reported to the containers that join it.
 	Warnings []string `json:"warnings,omitempty"`
@@ -70,6 +74,7 @@ type CreateNetworkOptions struct {
 	Driver         string
 	Labels         map[string]string
 	Internal       bool
+	Attachable     bool
 	EnableIPv6     bool
 	DisableIPv4    bool
 	IPAMConfigured bool
@@ -123,10 +128,13 @@ func (a *KubernetesDockerAdapter) CreateNetwork(ctx context.Context, opts Create
 		labels["com.docker.compose.project"] = opts.Name[:idx]
 	}
 	for k, v := range opts.Labels {
+		if strings.HasPrefix(k, types.LabelPrefix+"/") {
+			continue
+		}
 		labels[k] = v
 	}
 
-	record := networkRecord{Name: opts.Name, Driver: opts.Driver, Labels: labels, Warnings: optionWarnings}
+	record := networkRecord{Name: opts.Name, Driver: opts.Driver, Labels: labels, Warnings: optionWarnings, Internal: opts.Internal, Attachable: opts.Attachable}
 	if err := a.recordNetwork(ctx, record); err != nil {
 		return nil, nil, err
 	}
@@ -244,7 +252,10 @@ func (a *KubernetesDockerAdapter) ListNetworks(ctx context.Context) ([]NetworkSu
 
 // InspectNetwork returns a synthetic network by name or ID.
 func (a *KubernetesDockerAdapter) InspectNetwork(ctx context.Context, nameOrID string) (*NetworkSummary, error) {
-	networks, _ := a.ListNetworks(ctx)
+	networks, err := a.ListNetworks(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, n := range networks {
 		if n.Name == nameOrID || n.ID == nameOrID {
 			return &n, nil
@@ -455,12 +466,14 @@ func (a *KubernetesDockerAdapter) RemoveNetwork(ctx context.Context, nameOrID st
 	// rather than the name; resolve it back to the recorded name so
 	// runsOnNetwork, which only knows names, can check it.
 	name := nameOrID
-	if records, err := a.networkRecords(ctx); err == nil {
-		for _, r := range records {
-			if r.Name == nameOrID || networkIDForName(r.Name, a.namespace) == nameOrID {
-				name = r.Name
-				break
-			}
+	records, err := a.networkRecords(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if r.Name == nameOrID || networkIDForName(r.Name, a.namespace) == nameOrID {
+			name = r.Name
+			break
 		}
 	}
 	if runs, err := a.runsOnNetwork(ctx, name); err != nil {
