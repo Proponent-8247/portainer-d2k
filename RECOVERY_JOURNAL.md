@@ -1,16 +1,15 @@
 # RECOVERY_JOURNAL — D2K upstream compatibility and health-check remediation
 
 ## Current recovery pointer
-- Checkpoint: U2 (2026-12-05)
+- Checkpoint: U3 (2026-12-05)
 - Working branch: `feature/docker-healthchecks-upstream`
-- Reconciled HEAD before this journal: `54a2249cfa90c4d6a0c2a9e97cecdc0193a34f42`
+- Latest functional/test source: `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`
 - Frozen second review source: `96d3f9209ac48dacacb5dd8330e6d86129eb674c`
 - Original upstream merge base: `2508dde0d06476029be6aaee999b01c8262b6cc0`
 - Audited upstream SHA / 1.3.1: `302cfa72d7c9f2500d4216f23e381b209a062d82`
 - Last fully validated functional source on old baseline: `c07df0765c3db85f729c9a20161ef20f2862730e`
-- Audit: `UPSTREAM-1.3.1-COMPATIBILITY-AUDIT.md` at `32a03bca261b2e461f63a062aa561b2b3f6e31b2`
 - Ledger: 13 OPEN / 2 IN PROGRESS (002, 003) / 3 FIXED (001, 005, 017), old baseline only.
-- NEXT: repair HC-PRR-003 fake-client reactor (direct tracker, not recursive fake client) and formatting, reproduce red; implement native Lease UID+resourceVersion preconditions if confirmed. Preserve the narrow invariant and validate on exact old branch; do not merge old implementation into 1.3.1. Forward-port design and full requalification follow.
+- NEXT: inspect exact-source focused 47573056682, Kind 47573056646, full 47573056648; also inspect pre-fix real Kind 47573021000 for actual red evidence. Close 003 only if positive/adversarial real API and strict full gates pass. Preserve audit decision to forward-port independently to 1.3.1.
 
 ## Journal protocol
 This is the canonical current pointer and append-only chronological recovery log. Preserve historical checkpoints; only replace the single pointer above. Earlier R1–R6 entries remain intact in `HEALTHCHECK-RECOVERY-JOURNAL.md`. Findings are authoritative in `POST-REMEDIATION-REMEDIATION-HEALTHCHECK.md` and frozen review in `POST-REMEDIATION-REVIEW-HEALTHCHECK.md`. At each substantive checkpoint record pinned source/base, current branch SHA, validated SHA and exact CI results, coverage/findings, unresolved blockers and precise NEXT. Verify the committed journal from GitHub. Do not equate compile/unit green with positive/adversarial Kubernetes acceptance. Never rewrite published history or push unaccepted work into release branches.
@@ -29,3 +28,10 @@ This is the canonical current pointer and append-only chronological recovery log
 - Rejected namespace Role false lead: named Namespace requests populate Namespace in Kubernetes request parser. Actual scoped authorization still required.
 - Ledger reconciliation commit `54a2249cfa90c4d6a0c2a9e97cecdc0193a34f42`: HC-PRR-005 fixed for old reported slot-poisoning defect with 38467703307 / 38467703107 / 38467703411 exact c07df0765c evidence. HC-PRR-003 in progress, red not yet executed, fixture deadlock risk independently confirmed against client-go v0.35.3 Fake.Invokes lock. Original frozen 18 findings remain intact; all old fixed claims require 1.3.1 requalification.
 - Product changes: NONE during RO audit. Separate next activity is a narrow old-baseline HC-PRR-003 repair, to preserve transferable safety invariant without altering release branches or claiming new upstream validation.
+
+## U3 — Resumed HC-PRR-003, isolated old-baseline safety repair
+- Corrected fixture deadlock and formatting + selected red test in `72b68cc8fd62bf2c543c87d70d6c6a071a7c125a`. Reactor now uses object tracker rather than recursive fake client invocation.
+- **RED** focused [47572905278](https://github.com/Proponent-8247/portainer-d2k/actions/runs/47572905278): TestHealthManagerLeaseReleaseCannotDeleteSuccessor failed (missing UID/RV preconditions and successor Lease deleted); other selected tests passed. This is behavioral red evidence, not just a compile failure.
+- Real Kubernetes API interleaving/positive release test in `d2086723820a348dd568bdb0fa7b9d1a180e0b6b`: HTTP transport hook updates holder and ResourceVersion between ownership GET and DELETE, then verifies new holder survives and can release normally. Real pre-fix Kind 47573021000 pending.
+- Product fix `e06f426cadcd9bdc9fcdc3abd270b93a0f01ccfe`: releaseHealthManagerLease uses the observed native Lease UID AND ResourceVersion delete preconditions. Conflict must not be retried as unconditional deletion. This is a narrow old-baseline continuation, not a merge or forward-port.
+- Exact-source validation started: focused 47573056682, Kind 47573056646, full 47573056648. Pending at this checkpoint, no acceptance assumed. Health and network forward-port to 1.3.1 still not implemented.
