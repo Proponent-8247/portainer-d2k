@@ -1,0 +1,39 @@
+# Optional permissions for D2K_SWARM_HEALTH_CONTROLLER=true.
+# Apply in the same dedicated namespace as the regular d2k Role.
+# The base Role already grants ConfigMap lifecycle and Pod exec/deletion.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: d2k-swarm-health
+  namespace: d2k
+rules:
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["d2k-health-manager"]
+    verbs: ["get", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: d2k-swarm-health
+  namespace: d2k
+subjects:
+  - kind: ServiceAccount
+    name: d2k
+    namespace: d2k
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: d2k-swarm-health

@@ -3,6 +3,7 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,8 @@ type dockerHealthMonitorSpec struct {
 	Swarm               bool
 	Slot                int
 	ActivationNotBefore time.Time
+	HealthConfigJSON    string
+	RestartPolicyJSON   string
 }
 
 type swarmHealthRestartPolicy struct {
@@ -136,6 +139,12 @@ func (a *KubernetesDockerAdapter) StartHealthManager(parent context.Context) err
 	leaseCtx, cancelLease := context.WithTimeout(parent, 5*time.Second)
 	defer cancelLease()
 	if err := a.acquireHealthManagerLease(leaseCtx); err != nil {
+		return err
+	}
+	// Reset persisted readiness from a previous process before accepting API
+	// traffic. A fresh monitor must establish a fresh positive result.
+	if err := a.resetSwarmHealthGates(parent); err != nil {
+		a.releaseHealthManagerLease(leaseCtx)
 		return err
 	}
 
@@ -220,73 +229,86 @@ func (a *KubernetesDockerAdapter) reconcileHealthMonitors(ctx context.Context) e
 	desiredMonitors := map[string]struct{}{}
 	desiredPods := map[string]struct{}{}
 
+	var firstErr error
 	for _, deployment := range deployments.Items {
-		if deployment.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue || !swarmHealthGateEnabled(deployment.Spec.Template.Spec) {
+		if deployment.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 			continue
 		}
-		hc, err := readDockerHealthConfig(&deployment)
-		if err != nil || !healthcheckEnabled(hc) {
-			continue
-		}
-		if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {
-			continue
-		}
-
-		workloadName := deployment.Name
 		pods, err := a.ownedSwarmPods(ctx, deployment)
 		if err != nil {
-			return fmt.Errorf("unable to list pods for healthchecked deployment %q: %w", deployment.Name, err)
-		}
-
-		var lifecycle *swarmHealthLifecycleState
-		isSwarm := deployment.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue
-		if isSwarm {
-			if _, policyErr := decodeSwarmHealthRestartPolicyStrict(deployment.Annotations[types.AnnotationSwarmRestartPolicy]); policyErr != nil {
-				for _, pod := range pods.Items {
-					if pod.Status.Phase == corev1.PodRunning {
-						_ = a.setPodHealthConditionForUID(ctx, pod.Name, string(pod.UID), corev1.ConditionFalse, "HealthMetadataInvalid", policyErr.Error())
-					}
-				}
-				continue
+			if firstErr == nil {
+				firstErr = err
 			}
-			var lifecycleErr error
-			lifecycle, _, lifecycleErr = a.loadSwarmHealthLifecycleState(ctx, deployment)
-			if lifecycleErr != nil {
-				for _, pod := range pods.Items {
-					if pod.Status.Phase == corev1.PodRunning {
-						_ = a.setPodHealthConditionForUID(ctx, pod.Name, string(pod.UID), corev1.ConditionFalse, "HealthStateInvalid", lifecycleErr.Error())
-					}
-				}
-				continue
-			}
+			continue
 		}
-
+		gated := swarmHealthGateEnabled(deployment.Spec.Template.Spec)
 		for _, pod := range pods.Items {
-			if pod.Status.Phase != corev1.PodRunning {
+			gated = gated || swarmHealthGateEnabled(pod.Spec)
+		}
+		if !gated {
+			continue
+		}
+		// Invalid service metadata is not a disabled healthcheck. Withdraw
+		// existing gates and cancel workers instead of silently leaving True.
+		if swarmHealthGateEnabled(deployment.Spec.Template.Spec) {
+			hc, configErr := readDockerHealthConfig(&deployment)
+			if configErr == nil && !healthcheckEnabled(hc) {
+				configErr = fmt.Errorf("health-gated service has no executable healthcheck")
+			}
+			if configErr == nil && deployment.Annotations[types.AnnotationHealthcheck] != deployment.Spec.Template.Annotations[types.AnnotationHealthcheck] {
+				configErr = fmt.Errorf("service and Pod-template health configuration differ")
+			}
+			if configErr == nil {
+				_, configErr = decodeSwarmHealthRestartPolicyStrict(deployment.Annotations[types.AnnotationSwarmRestartPolicy])
+			}
+			if configErr != nil {
+				a.withdrawSwarmHealthGates(ctx, pods.Items, "HealthMetadataInvalid", configErr.Error())
+				if firstErr == nil {
+					firstErr = configErr
+				}
 				continue
 			}
-			status, ok := containerStatusByName(pod, workloadName)
-			if !ok || status.State.Running == nil || status.ContainerID == "" {
+		}
+		lifecycle, _, err := a.loadSwarmHealthLifecycleState(ctx, deployment)
+		if err != nil {
+			a.withdrawSwarmHealthGates(ctx, pods.Items, "HealthStateInvalid", err.Error())
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, pod := range pods.Items {
+			if !swarmHealthGateEnabled(pod.Spec) || pod.DeletionTimestamp != nil {
+				continue
+			}
+			hc, configErr := decodeDockerHealthConfig(pod.Annotations, pod.Name)
+			if configErr == nil && !healthcheckEnabled(hc) {
+				configErr = fmt.Errorf("health-gated Pod has no revision-local executable healthcheck")
+			}
+			if configErr == nil {
+				_, configErr = decodeSwarmHealthRestartPolicyStrict(pod.Annotations[types.AnnotationSwarmRestartPolicy])
+			}
+			if configErr != nil {
+				a.withdrawSwarmHealthGates(ctx, []corev1.Pod{pod}, "HealthMetadataInvalid", configErr.Error())
+				if firstErr == nil {
+					firstErr = configErr
+				}
+				continue
+			}
+			status, ok := containerStatusByName(pod, deployment.Name)
+			slot := lifecycle.slotForPodUID(string(pod.UID))
+			if pod.Status.Phase != corev1.PodRunning || !ok || status.State.Running == nil || status.ContainerID == "" || slot == nil || slot.CurrentContainerID != status.ContainerID {
+				a.withdrawSwarmHealthGates(ctx, []corev1.Pod{pod}, "HealthStarting", "task runtime is not yet assigned and running")
 				continue
 			}
 
-			slotNumber := 0
 			activationNotBefore := time.Time{}
-			if isSwarm {
-				slotNumber = parseSwarmSlotLabel(pod)
-				if slotNumber <= 0 {
-					// Slot assignment is the durable identity boundary for Swarm
-					// health management. Do not start an unfenced task monitor.
-					continue
-				}
-				if lifecycle != nil {
-					if slot := lifecycle.Slots[slotKey(slotNumber)]; slot != nil && slot.ActivationNotBefore > 0 {
-						activationNotBefore = time.Unix(0, slot.ActivationNotBefore)
-					}
-				}
+			if slot.ActivationNotBefore > 0 {
+				activationNotBefore = time.Unix(0, slot.ActivationNotBefore)
 			}
-
-			key := string(pod.UID) + "/" + status.ContainerID
+			rawHealth := pod.Annotations[types.AnnotationHealthcheck]
+			rawPolicy := pod.Annotations[types.AnnotationSwarmRestartPolicy]
+			key := fmt.Sprintf("%s/%s/%x", pod.UID, status.ContainerID, sha256.Sum256([]byte(rawHealth+"\x00"+rawPolicy)))
 			desiredMonitors[key] = struct{}{}
 			desiredPods[string(pod.UID)] = struct{}{}
 
@@ -296,14 +318,16 @@ func (a *KubernetesDockerAdapter) reconcileHealthMonitors(ctx context.Context) e
 				Key:                 key,
 				PodUID:              string(pod.UID),
 				PodName:             pod.Name,
-				ContainerName:       workloadName,
+				ContainerName:       deployment.Name,
 				ContainerID:         status.ContainerID,
 				DeploymentName:      deployment.Name,
 				StartedAt:           status.State.Running.StartedAt.Time,
 				Healthcheck:         hcCopy,
-				Swarm:               isSwarm,
-				Slot:                slotNumber,
+				Swarm:               true,
+				Slot:                slot.Slot,
 				ActivationNotBefore: activationNotBefore,
+				HealthConfigJSON:    rawHealth,
+				RestartPolicyJSON:   rawPolicy,
 			}
 			a.ensureHealthMonitor(ctx, spec)
 		}
@@ -332,7 +356,7 @@ func (a *KubernetesDockerAdapter) reconcileHealthMonitors(ctx context.Context) e
 	}
 	a.healthMu.Unlock()
 
-	return nil
+	return firstErr
 }
 
 func (a *KubernetesDockerAdapter) ensureHealthMonitor(parent context.Context, spec dockerHealthMonitorSpec) {
@@ -717,6 +741,9 @@ func (a *KubernetesDockerAdapter) validateHealthMonitorPod(pod *corev1.Pod, spec
 	if !a.monitorOwns(spec, token) || string(pod.UID) != spec.PodUID || pod.DeletionTimestamp != nil {
 		return context.Canceled
 	}
+	if spec.Swarm && (!swarmHealthGateEnabled(pod.Spec) || pod.Annotations[types.AnnotationHealthcheck] != spec.HealthConfigJSON || pod.Annotations[types.AnnotationSwarmRestartPolicy] != spec.RestartPolicyJSON) {
+		return context.Canceled
+	}
 	cs, ok := containerStatusByName(*pod, spec.ContainerName)
 	if !ok || cs.ContainerID != spec.ContainerID || cs.State.Running == nil {
 		return context.Canceled
@@ -863,4 +890,85 @@ func (a *KubernetesDockerAdapter) setPodHealthConditionForRuntime(ctx context.Co
 		}
 		return nil
 	})
+}
+
+// withdrawSwarmHealthGates cancels current ownership before writing False.
+func (a *KubernetesDockerAdapter) withdrawSwarmHealthGates(ctx context.Context, pods []corev1.Pod, reason, message string) {
+	for _, pod := range pods {
+		if !swarmHealthGateEnabled(pod.Spec) || pod.DeletionTimestamp != nil {
+			continue
+		}
+		uid := string(pod.UID)
+		a.healthMu.Lock()
+		if owner, ok := a.healthCurrent[uid]; ok {
+			if registration := a.healthMonitors[owner.key]; registration != nil && registration.cancel != nil {
+				registration.cancel()
+			}
+			delete(a.healthCurrent, uid)
+		}
+		delete(a.healthStates, uid)
+		a.healthMu.Unlock()
+		if err := a.setPodHealthConditionForUID(ctx, pod.Name, uid, corev1.ConditionFalse, reason, message); err != nil {
+			log.Warn().Err(err).Str("pod", pod.Name).Msg("Unable to withdraw stale Swarm health readiness")
+		}
+	}
+}
+
+func (a *KubernetesDockerAdapter) resetSwarmHealthGates(ctx context.Context) error {
+	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+	if err != nil {
+		return err
+	}
+	for _, d := range deps.Items {
+		if d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+			continue
+		}
+		pods, err := a.ownedSwarmPods(ctx, d)
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods.Items {
+			if swarmHealthGateEnabled(pod.Spec) && pod.DeletionTimestamp == nil {
+				if err := a.setPodHealthConditionForUID(ctx, pod.Name, string(pod.UID), corev1.ConditionFalse, "HealthStarting", "waiting for new controller health result"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateSwarmHealthMode prevents silent removal of a controller that still
+// owns persistent Pod readiness gates. It does not mutate any workload.
+func (a *KubernetesDockerAdapter) ValidateSwarmHealthMode(ctx context.Context) error {
+	deps, err := a.client.AppsV1().Deployments(a.namespace).List(ctx, metav1ListOptions())
+	if err != nil {
+		return err
+	}
+	for _, d := range deps.Items {
+		if d.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+			continue
+		}
+		if swarmHealthGateEnabled(d.Spec.Template.Spec) {
+			if !a.swarmHealthController {
+				return fmt.Errorf("service %q uses precise Swarm health; migrate it before disabling the controller", d.Name)
+			}
+			h, err := readDockerHealthConfig(&d)
+			if err != nil || !healthcheckEnabled(h) || d.Annotations[types.AnnotationHealthcheck] != d.Spec.Template.Annotations[types.AnnotationHealthcheck] {
+				return fmt.Errorf("service %q has missing or invalid revision-local health metadata; migrate it before activation", d.Name)
+			}
+		}
+	}
+	if !a.swarmHealthController {
+		pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1ListOptions())
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods.Items {
+			if pod.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue && swarmHealthGateEnabled(pod.Spec) && pod.DeletionTimestamp == nil {
+				return fmt.Errorf("Pod %q still has a precise Swarm health readiness gate", pod.Name)
+			}
+		}
+	}
+	return nil
 }
