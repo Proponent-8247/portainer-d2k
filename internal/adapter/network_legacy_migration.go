@@ -204,7 +204,7 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context, ownLe
 	snapshot := &legacyMigrationSnapshot{
 		NamespaceUID: string(ns.UID), NamespaceRV: ns.ResourceVersion,
 		World: a.isolation.world,
-		Plan: LegacyNetworkMigrationPlan{Namespace: a.namespace, Networks: []string{}, Workloads: []string{}, Services: []string{}},
+		Plan:  LegacyNetworkMigrationPlan{Namespace: a.namespace, Networks: []string{}, Workloads: []string{}, Services: []string{}},
 	}
 	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {

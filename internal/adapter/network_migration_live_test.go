@@ -106,7 +106,7 @@ func TestLiveMigrationWithServiceAccountAndInterruption(t *testing.T) {
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": workload}},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels},
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: workload, Image: "busybox:1.37.0", Command: []string{"sleep", "3600"}}}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: workload, Image: "busybox:1.37.0", Command: []string{"sleep", "3600"}}}},
 			},
 		},
 	}
