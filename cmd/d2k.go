@@ -142,6 +142,18 @@ func serve() {
 		serverCfg.CertPEM, serverCfg.KeyPEM, serverCfg.CAPEM = material.Cert, material.Key, material.CA
 	}
 
+	// A generated Secret can be mounted while its first-start transaction is
+	// still pending. Check the API before opening a listener in the default
+	// projected volume configuration.
+	if !cfg.Insecure && serverCfg.CertPEM == nil && cfg.TLSCertFile == "/etc/d2k/tls/tls.crt" && cfg.TLSKeyFile == "/etc/d2k/tls/tls.key" && cfg.TLSCAFile == "/etc/d2k/tls/ca.crt" {
+		material, recovered, err := a.RecoverMountedTLS(ctx, cfg.TLSSANs)
+		if err != nil {
+			log.Fatal().Err(err).Msg("Unable to recover pending mounted TLS material")
+		}
+		if recovered {
+			serverCfg.CertPEM, serverCfg.KeyPEM, serverCfg.CAPEM = material.Cert, material.Key, material.CA
+		}
+	}
 	handler := router.New(a, cfg.Namespace, cfg.SwarmMode)
 	err = server.Run(ctx, serverCfg, handler)
 	if err != nil {
