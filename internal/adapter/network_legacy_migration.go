@@ -1,19 +1,22 @@
 package adapter
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
-
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/portainer/d2k/internal/types"
 )
@@ -144,88 +147,254 @@ func (a *KubernetesDockerAdapter) importLegacyNetworkRecords(ctx context.Context
 	})
 }
 
-// MigrateLegacyNetworkIsolation imports the catalog and converts stopped workload metadata.
-// Run only while the old daemon is stopped. Legacy policy removal and activation
-// are separate, operator-reviewed steps; no running workload is modified.
-func (a *KubernetesDockerAdapter) MigrateLegacyNetworkIsolation(ctx context.Context) error {
-	if a.isolation == nil {
-		return fmt.Errorf("migration requires isolation configuration")
-	}
+// LegacyNetworkMigrationPlan is a read-only summary. It deliberately excludes
+// workload specifications, credentials, and environment values.
+type LegacyNetworkMigrationPlan struct {
+	Namespace string   `json:"namespace"`
+	Digest    string   `json:"digest"`
+	Networks  []string `json:"networks"`
+	Workloads []string `json:"workloads_to_update"`
+	Services  []string `json:"services_to_update"`
+}
+
+type legacyMigrationSnapshot struct {
+	NamespaceUID string
+	NamespaceRV  string
+	Operations   []patchOp
+	Sources      []corev1.ConfigMap
+	Deployments  []*appsv1.Deployment
+	Services     []*corev1.Service
+	Plan         LegacyNetworkMigrationPlan
+}
+
+// PlanLegacyNetworkIsolation validates all stopped workloads and their
+// Services before changing any namespace annotation or workload.
+func (a *KubernetesDockerAdapter) PlanLegacyNetworkIsolation(ctx context.Context) (LegacyNetworkMigrationPlan, error) {
 	defer a.lockIsolation()()
-	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1ListOptions())
+	snapshot, err := a.planLegacyMigration(ctx)
 	if err != nil {
-		return err
+		return LegacyNetworkMigrationPlan{}, err
+	}
+	return snapshot.Plan, nil
+}
+
+func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context) (*legacyMigrationSnapshot, error) {
+	if a.isolation == nil {
+		return nil, fmt.Errorf("migration requires isolation configuration")
+	}
+	ns, err := a.client.CoreV1().Namespaces().Get(ctx, a.namespace, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	if ns.UID == "" || ns.ResourceVersion == "" || ns.DeletionTimestamp != nil {
+		return nil, fmt.Errorf("namespace has no stable migration identity")
+	}
+	snapshot := &legacyMigrationSnapshot{
+		NamespaceUID: string(ns.UID), NamespaceRV: ns.ResourceVersion,
+		Plan: LegacyNetworkMigrationPlan{Namespace: a.namespace, Networks: []string{}, Workloads: []string{}, Services: []string{}},
+	}
+	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
 	}
 	for _, pod := range pods.Items {
-		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
-			return fmt.Errorf("stop managed Pod %q before migration", pod.Name)
+		if (pod.Labels[types.LabelManagedBy] == types.LabelManagedByValue || pod.Labels["app"] == "d2k") && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+			return nil, fmt.Errorf("stop managed Pod or daemon %q before migration", pod.Name)
 		}
 	}
 	api := a.client.AppsV1().Deployments(a.namespace)
-	deps, err := api.List(ctx, metav1ListOptions())
+	deps, err := api.List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for _, d := range deps.Items {
-		if d.Spec.Replicas == nil || *d.Spec.Replicas != 0 {
-			return fmt.Errorf("scale managed Deployment %q to zero before migration", d.Name)
+	cms, err := a.client.CoreV1().ConfigMaps(a.namespace).List(ctx, metav1.ListOptions{LabelSelector: legacyNetworkStateLabel + "=true"})
+	if err != nil {
+		return nil, err
+	}
+	snapshot.Operations, err = planLegacyNetworkImport(ns.Annotations, cms.Items, a.namespace)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.Sources = cms.Items
+	slices.SortFunc(snapshot.Sources, func(a, b corev1.ConfigMap) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(snapshot.Operations, func(a, b patchOp) int { return strings.Compare(a.Path, b.Path) })
+	records, err := parseNetworkRecords(ns.Annotations)
+	if err != nil {
+		return nil, err
+	}
+	for _, cm := range cms.Items {
+		r, err := legacyNetworkRecord(cm, a.namespace)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.ContainsFunc(records, func(existing networkRecord) bool { return existing.Name == r.Name }) {
+			records = append(records, r)
 		}
 	}
-	if err := a.importLegacyNetworkRecords(ctx); err != nil {
-		return err
-	}
-	catalog, err := a.isolationCatalog(ctx)
+	catalog, err := isolationNetworkCatalog(records, a.namespace)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	plans := make([]*appsv1.Deployment, 0, len(deps.Items))
+	for _, r := range records {
+		snapshot.Plan.Networks = append(snapshot.Plan.Networks, r.Name)
+	}
+	slices.Sort(snapshot.Plan.Networks)
+
+	services, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var desired []appsv1.Deployment
+	slices.SortFunc(deps.Items, func(a, b appsv1.Deployment) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(services.Items, func(a, b corev1.Service) int { return strings.Compare(a.Name, b.Name) })
 	for _, d := range deps.Items {
+		managed := d.Labels[types.LabelManagedBy] == types.LabelManagedByValue
+		if !managed && d.Labels["app"] != "d2k" {
+			continue
+		}
+		if d.Spec.Replicas == nil || *d.Spec.Replicas != 0 || d.DeletionTimestamp != nil {
+			return nil, fmt.Errorf("scale managed Deployment or daemon %q to zero before migration", d.Name)
+		}
+		if !managed {
+			continue
+		}
+		if d.UID == "" || d.ResourceVersion == "" {
+			return nil, fmt.Errorf("workload %q has no stable identity", d.Name)
+		}
 		next := d.DeepCopy()
 		swarm := d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue
-		var names []string
+		var refs []string
 		if raw, ok := d.Annotations[legacyNetworkIDsAnnotation]; ok {
-			var refs []string
 			if err := json.Unmarshal([]byte(raw), &refs); err != nil || refs == nil {
-				return fmt.Errorf("invalid legacy membership on %q", d.Name)
-			}
-			names, err = resolveIsolationNetworks(catalog, a.namespace, refs, swarm)
-			if err != nil {
-				return err
-			}
-		} else if d.Annotations[types.AnnotationNetworks] != "" {
-			names, err = strictIsolationMembership(d)
-			if err != nil {
-				return err
+				return nil, fmt.Errorf("invalid legacy membership on %q", d.Name)
 			}
 		} else {
-			return fmt.Errorf("workload %q has no migration-safe membership", d.Name)
+			refs, err = strictIsolationMembership(d)
+			if err != nil {
+				return nil, err
+			}
+		}
+		names, err := resolveIsolationNetworks(catalog, a.namespace, refs, swarm)
+		if err != nil {
+			return nil, err
 		}
 		if d.Labels[isolationMemberLabel] != "" {
 			current, err := strictIsolationMembership(d)
-			if err != nil || !slices.Equal(current, names) {
-				return fmt.Errorf("conflicting migrated membership on %q", d.Name)
+			if err != nil || !slices.Equal(current, names) || d.Spec.Template.Labels[isolationMemberLabel] != d.Labels[isolationMemberLabel] {
+				return nil, fmt.Errorf("conflicting migrated membership on %q", d.Name)
 			}
-			continue
+		} else {
+			// Derive a stable token from the actual workload UID so repeated
+			// previews do not generate different plans.
+			next.Labels[isolationMemberLabel] = string(d.UID)
 		}
-		// Ports must be derived from reviewed Service state, not guessed from
-		// a legacy annotation. Refuse implicit publication during conversion.
-		services, err := a.client.CoreV1().Services(a.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app=" + d.Name})
+		var ports []isolationPort
+		for _, service := range services.Items {
+			labelOwner := service.Labels[types.LabelWorkloadName]
+			if swarm {
+				labelOwner = service.Labels[types.LabelSwarmService]
+			}
+			if labelOwner != d.Name && service.Spec.Selector["app"] != d.Name {
+				continue
+			}
+			if service.Labels[types.LabelManagedBy] != types.LabelManagedByValue || labelOwner != d.Name || service.Spec.Selector["app"] != d.Name || service.UID == "" || service.ResourceVersion == "" {
+				return nil, fmt.Errorf("Service %q has ambiguous workload ownership", service.Name)
+			}
+			if service.Spec.Type == corev1.ServiceTypeExternalName || len(service.Spec.ExternalIPs) != 0 {
+				return nil, fmt.Errorf("Service %q has unsupported external routing; review it manually", service.Name)
+			}
+			for _, owner := range service.OwnerReferences {
+				if owner.APIVersion != "apps/v1" || owner.Kind != "Deployment" || owner.Name != d.Name || owner.UID != d.UID {
+					return nil, fmt.Errorf("Service %q has a foreign owner", service.Name)
+				}
+			}
+			if service.Spec.Type == corev1.ServiceTypeLoadBalancer || service.Spec.Type == corev1.ServiceTypeNodePort {
+				for _, p := range service.Spec.Ports {
+					if p.TargetPort.Type != intstr.Int {
+						return nil, fmt.Errorf("Service %q uses a named targetPort; review it manually", service.Name)
+					}
+					target := p.TargetPort.IntVal
+					if target == 0 {
+						target = p.Port
+					}
+					protocol := p.Protocol
+					if protocol == "" {
+						protocol = corev1.ProtocolTCP
+					}
+					port := isolationPort{Protocol: protocol, Port: target}
+					if !slices.Contains(ports, port) {
+						ports = append(ports, port)
+					}
+				}
+			}
+			bound := service.DeepCopy()
+			a.bindIsolationService(bound, next)
+			if !reflect.DeepEqual(bound, &service) {
+				snapshot.Services = append(snapshot.Services, bound)
+				snapshot.Plan.Services = append(snapshot.Plan.Services, service.Name)
+			}
+		}
+		slices.SortFunc(ports, func(a, b isolationPort) int {
+			if a.Protocol != b.Protocol {
+				return strings.Compare(string(a.Protocol), string(b.Protocol))
+			}
+			return cmp.Compare(a.Port, b.Port)
+		})
+		if err := prepareIsolationDeploymentWithCatalog(next, catalog, a.namespace, names, swarm, ports); err != nil {
+			return nil, err
+		}
+		desired = append(desired, *next)
+		if !reflect.DeepEqual(next, &d) {
+			snapshot.Deployments = append(snapshot.Deployments, next)
+			snapshot.Plan.Workloads = append(snapshot.Plan.Workloads, d.Name)
+		}
+	}
+	if _, err := compileIsolationPolicies(a.namespace, records, desired, a.isolation.world); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(encoded)
+	snapshot.Plan.Digest = fmt.Sprintf("%x", sum)
+	return snapshot, nil
+}
+
+// ApplyLegacyNetworkIsolation re-plans before mutation and requires the exact
+// preview digest. Each write is conditional on its observed version. This is
+// not a multi-object transaction: on interruption, stay offline and re-plan.
+// Legacy ConfigMaps and NetworkPolicies are intentionally preserved.
+func (a *KubernetesDockerAdapter) ApplyLegacyNetworkIsolation(ctx context.Context, confirmation string) error {
+	defer a.lockIsolation()()
+	snapshot, err := a.planLegacyMigration(ctx)
+	if err != nil {
+		return err
+	}
+	if confirmation == "" || confirmation != snapshot.Plan.Digest {
+		return fmt.Errorf("migration plan changed or confirmation digest is missing; preview again")
+	}
+	if len(snapshot.Operations) != 0 {
+		ops := append([]patchOp{
+			{Op: "test", Path: "/metadata/uid", Value: snapshot.NamespaceUID},
+			{Op: "test", Path: "/metadata/resourceVersion", Value: snapshot.NamespaceRV},
+		}, snapshot.Operations...)
+		body, err := json.Marshal(ops)
 		if err != nil {
 			return err
 		}
-		for _, service := range services.Items {
-			if service.Spec.Type == corev1.ServiceTypeLoadBalancer || service.Spec.Type == corev1.ServiceTypeNodePort {
-				return fmt.Errorf("review published Service %q before migrating %q", service.Name, d.Name)
-			}
-		}
-		if err := a.prepareIsolationDeployment(ctx, next, names, swarm, nil); err != nil {
+		if _, err := a.client.CoreV1().Namespaces().Patch(ctx, a.namespace, k8stypes.JSONPatchType, body, metav1.PatchOptions{}); err != nil {
 			return err
 		}
-		plans = append(plans, next)
 	}
-	for _, d := range plans {
-		if _, err := api.Update(ctx, d, metav1.UpdateOptions{}); err != nil {
-			return err
+	for _, d := range snapshot.Deployments {
+		if _, err := a.client.AppsV1().Deployments(a.namespace).Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("migration interrupted at workload %q; keep workloads stopped and preview again: %w", d.Name, err)
+		}
+	}
+	for _, svc := range snapshot.Services {
+		if _, err := a.client.CoreV1().Services(a.namespace).Update(ctx, svc, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("migration interrupted at Service %q; keep workloads stopped and preview again: %w", svc.Name, err)
 		}
 	}
 	return nil
