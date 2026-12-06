@@ -747,6 +747,15 @@ func (a *KubernetesDockerAdapter) reconcileSwarmHealthLifecycle(ctx context.Cont
 		if !gated {
 			continue
 		}
+		if swarmHealthGateEnabled(deployment.Spec.Template.Spec) {
+			if err := validateGatedDeploymentHealth(deployment); err != nil {
+				a.withdrawSwarmHealthGates(ctx, pods.Items, "HealthMetadataInvalid", err.Error())
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+		}
 		state, err := a.ensureSwarmSlotAssignments(ctx, deployment, pods.Items)
 		if err != nil {
 			if deploymentHealthEnabled(deployment) {
@@ -1065,7 +1074,7 @@ func (a *KubernetesDockerAdapter) verifySwarmDeployment(ctx context.Context, exp
 	if err != nil {
 		return err
 	}
-	if current.UID != expected.UID || current.Generation != expected.Generation || current.DeletionTimestamp != nil || current.Labels[types.LabelManagedBy] != types.LabelManagedByValue || current.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+	if current.UID != expected.UID || current.Generation != expected.Generation || current.Annotations[types.AnnotationHealthcheck] != expected.Annotations[types.AnnotationHealthcheck] || current.Annotations[types.AnnotationSwarmRestartPolicy] != expected.Annotations[types.AnnotationSwarmRestartPolicy] || current.DeletionTimestamp != nil || current.Labels[types.LabelManagedBy] != types.LabelManagedByValue || current.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
 		return fmt.Errorf("service %q identity or generation changed", expected.Name)
 	}
 	return a.checkHealthLease(ctx)
