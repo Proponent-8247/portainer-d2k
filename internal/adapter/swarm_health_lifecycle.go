@@ -732,9 +732,6 @@ func (a *KubernetesDockerAdapter) reconcileSwarmHealthLifecycle(ctx context.Cont
 
 	var firstErr error
 	for _, deployment := range deployments.Items {
-		if !swarmHealthGateEnabled(deployment.Spec.Template.Spec) {
-			continue
-		}
 		pods, err := a.ownedSwarmPods(ctx, deployment)
 		if err != nil {
 			if firstErr == nil {
@@ -743,6 +740,13 @@ func (a *KubernetesDockerAdapter) reconcileSwarmHealthLifecycle(ctx context.Cont
 			continue
 		}
 
+		gated := swarmHealthGateEnabled(deployment.Spec.Template.Spec)
+		for _, pod := range pods.Items {
+			gated = gated || swarmHealthGateEnabled(pod.Spec)
+		}
+		if !gated {
+			continue
+		}
 		state, err := a.ensureSwarmSlotAssignments(ctx, deployment, pods.Items)
 		if err != nil {
 			if deploymentHealthEnabled(deployment) {
@@ -755,7 +759,7 @@ func (a *KubernetesDockerAdapter) reconcileSwarmHealthLifecycle(ctx context.Cont
 			}
 			continue
 		}
-		if !deploymentHealthEnabled(deployment) {
+		if !swarmHealthGateEnabled(deployment.Spec.Template.Spec) || !deploymentHealthEnabled(deployment) {
 			continue
 		}
 		if err := a.reconcileSwarmDeploymentHealth(ctx, deployment, pods.Items, state); err != nil && firstErr == nil {
@@ -812,6 +816,11 @@ func (a *KubernetesDockerAdapter) reconcileSwarmDeploymentHealth(
 		}
 		pod, ok := podsByUID[slot.CurrentPodUID]
 		if !ok || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		// Kubernetes owns retirement of old revisions. Never apply a new
+		// restart policy or health command to a Pod from an old template.
+		if !swarmHealthGateEnabled(pod.Spec) || pod.Annotations[types.AnnotationHealthcheck] != deployment.Spec.Template.Annotations[types.AnnotationHealthcheck] || pod.Annotations[types.AnnotationSwarmRestartPolicy] != deployment.Spec.Template.Annotations[types.AnnotationSwarmRestartPolicy] {
 			continue
 		}
 		health := a.healthStateForPod(pod)

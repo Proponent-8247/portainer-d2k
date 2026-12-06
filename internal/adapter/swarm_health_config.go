@@ -3,6 +3,7 @@ package adapter
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -25,11 +26,11 @@ func (a *KubernetesDockerAdapter) configureSwarmHealth(d *appsv1.Deployment, spe
 	}
 	enabled := healthcheckEnabled(h)
 	if enabled {
-		if spec.EndpointSpec.Mode == "dnsrr" {
+		if strings.EqualFold(spec.EndpointSpec.Mode, "dnsrr") || d.Annotations[types.AnnotationEndpointMode] == "dnsrr" {
 			return errdefs.InvalidParameter(fmt.Errorf("health-gated services do not support dnsrr"))
 		}
 		for _, p := range spec.EndpointSpec.Ports {
-			if p.PublishMode == "host" {
+			if strings.EqualFold(p.PublishMode, "host") {
 				return errdefs.InvalidParameter(fmt.Errorf("health-gated services do not support host publication"))
 			}
 		}
@@ -73,5 +74,19 @@ func (a *KubernetesDockerAdapter) configureSwarmHealth(d *appsv1.Deployment, spe
 		return err
 	}
 	d.Annotations[types.AnnotationSwarmRestartPolicy] = string(raw)
+	if d.Spec.Template.Annotations == nil {
+		d.Spec.Template.Annotations = map[string]string{}
+	}
+	// A rolling update must not run the new health command in an old Pod.
+	// Store the exact settings in the Pod template, making them revision-local.
+	if enabled {
+		if err := storeDockerHealthConfig(d.Spec.Template.Annotations, h); err != nil {
+			return err
+		}
+		d.Spec.Template.Annotations[types.AnnotationSwarmRestartPolicy] = string(raw)
+	} else {
+		delete(d.Spec.Template.Annotations, types.AnnotationHealthcheck)
+		delete(d.Spec.Template.Annotations, types.AnnotationSwarmRestartPolicy)
+	}
 	return nil
 }

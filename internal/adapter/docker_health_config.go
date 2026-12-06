@@ -84,13 +84,17 @@ func storeDockerHealthConfig(annotations map[string]string, h *container.HealthC
 }
 
 func readDockerHealthConfig(d *appsv1.Deployment) (*container.HealthConfig, error) {
-	raw, exists := d.Annotations[types.AnnotationHealthcheck]
+	return decodeDockerHealthConfig(d.Annotations, d.Name)
+}
+
+func decodeDockerHealthConfig(annotations map[string]string, name string) (*container.HealthConfig, error) {
+	raw, exists := annotations[types.AnnotationHealthcheck]
 	if !exists {
 		return nil, nil
 	}
 	var h *container.HealthConfig
 	if err := json.Unmarshal([]byte(raw), &h); err != nil || h == nil {
-		return nil, errdefs.InvalidParameter(fmt.Errorf("invalid stored Docker health configuration for %q", d.Name))
+		return nil, errdefs.InvalidParameter(fmt.Errorf("invalid stored Docker health configuration for %q", name))
 	}
 	if err := validateDockerHealthConfig(h); err != nil {
 		return nil, err

@@ -149,6 +149,9 @@ func serve() {
 		serverCfg.CertPEM, serverCfg.KeyPEM, serverCfg.CAPEM = material.Cert, material.Key, material.CA
 	}
 
+	if err := a.ValidateSwarmHealthMode(ctx); err != nil {
+		log.Fatal().Err(err).Msg("Unable to validate Swarm health controller mode")
+	}
 	if cfg.SwarmHealthController {
 		if !cfg.SwarmMode {
 			log.Fatal().Msg("Swarm health controller requires Swarm mode")
