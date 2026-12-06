@@ -474,7 +474,7 @@ func (a *KubernetesDockerAdapter) ensureSwarmSlotAssignments(
 				// if it was not already observed at failure-intent creation.
 				if pending.FailedAt != 0 &&
 					(candidate.CreationTimestamp.IsZero() ||
-						candidate.CreationTimestamp.Time.Unix() < time.Unix(0, pending.FailedAt).Unix()) {
+						candidate.CreationTimestamp.Unix() < time.Unix(0, pending.FailedAt).Unix()) {
 					continue
 				}
 				if knownReplacementPodUID(pending, uid) {

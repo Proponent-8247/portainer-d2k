@@ -39,7 +39,7 @@ func TestHealthManagerLeaseReleaseCannotDeleteSuccessor(t *testing.T) {
 	client := a.client.(*fake.Clientset)
 	tracker := client.Tracker()
 	leases := coordinationv1.SchemeGroupVersion.WithResource("leases")
-	client.Fake.PrependReactor("delete", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+	client.PrependReactor("delete", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		called = true
 		options := action.(k8stesting.DeleteAction).GetDeleteOptions()
 		if options.Preconditions == nil ||

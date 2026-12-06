@@ -20,6 +20,7 @@ package adapter
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/rs/zerolog/log"
@@ -1405,7 +1407,7 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 		var lifecycle *swarmHealthLifecycleState
 		if a.swarmHealthController && swarmHealthGateEnabled(dep.Spec.Template.Spec) {
 			var err error
-			lifecycle, _, err = a.loadSwarmHealthLifecycleState(ctx, dep)
+			lifecycle, err = a.swarmLifecycleStateForDeployment(ctx, dep)
 			if err != nil {
 				return nil, err
 			}
@@ -1428,12 +1430,22 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 				}
 				result = append(result, task)
 			} else {
-				// Pod not yet scheduled - synthesise a preparing task.
+				// Hash the full UID and slot: swarmID alone truncates the slot suffix.
+				taskID := swarmID(fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s-task-%d", dep.UID, slot)))))
+				createdAt := dep.CreationTimestamp.UTC().Format(time.RFC3339Nano)
+				if lifecycle != nil {
+					if saved := lifecycle.Slots[slotKey(int(slot))]; saved != nil && saved.Pending != nil && saved.Pending.ReplacementTaskID != "" {
+						taskID = saved.Pending.ReplacementTaskID
+						if saved.Pending.DeleteCommittedAt != 0 {
+							createdAt = time.Unix(0, saved.Pending.DeleteCommittedAt).UTC().Format(time.RFC3339Nano)
+						}
+					}
+				}
 				result = append(result, map[string]any{
-					"ID":        swarmID(fmt.Sprintf("%s-task-%d", string(dep.UID), slot)),
+					"ID":        taskID,
 					"Version":   map[string]any{"Index": uint64(1)},
-					"CreatedAt": dep.CreationTimestamp.UTC().Format("2006-01-02T15:04:05.000000000Z"),
-					"UpdatedAt": dep.CreationTimestamp.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+					"CreatedAt": createdAt,
+					"UpdatedAt": createdAt,
 					"Spec": map[string]any{
 						"ContainerSpec": map[string]any{
 							"Image": dep.Annotations[types.AnnotationImageRef],
@@ -1445,14 +1457,41 @@ func (a *KubernetesDockerAdapter) SwarmListTasks(ctx context.Context, serviceFil
 					"Status": map[string]any{
 						"State":     "preparing",
 						"Message":   "",
-						"Timestamp": dep.CreationTimestamp.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+						"Timestamp": createdAt,
 					},
 					"DesiredState": "running",
 				})
 			}
 		}
+		if lifecycle != nil {
+			// Return bounded history for every retained slot, including scaled-down
+			// slots. The same task ID must never appear twice in a single result.
+			var slots []int
+			for _, saved := range lifecycle.Slots {
+				if saved != nil {
+					slots = append(slots, saved.Slot)
+				}
+			}
+			sort.Ints(slots)
+			for _, slot := range slots {
+				for _, record := range lifecycle.Slots[slotKey(slot)].TaskHistory {
+					if nodeID := nodeSwarmIDs[record.NodeName]; nodeID != "" {
+						record.NodeID = nodeID
+					}
+					result = append(result, lifecycleTaskToSwarmTask(record))
+				}
+			}
+		}
 	}
 
+	seen := map[string]bool{}
+	for _, task := range result {
+		id, ok := task["ID"].(string)
+		if !ok || id == "" || seen[id] {
+			return nil, fmt.Errorf("invalid or duplicate Swarm task identity %q", id)
+		}
+		seen[id] = true
+	}
 	return result, nil
 }
 
@@ -2330,8 +2369,10 @@ func kubePodToSwarmTask(p corev1.Pod, serviceID string, nodeSwarmID string, slot
 	case corev1.PodSucceeded:
 		state = "complete"
 	}
+	desiredState := "running"
 	if p.DeletionTimestamp != nil {
 		state = "shutdown"
+		desiredState = "shutdown"
 	}
 
 	// ContainerStatus for docker service ps error column.
@@ -2398,7 +2439,7 @@ func kubePodToSwarmTask(p corev1.Pod, serviceID string, nodeSwarmID string, slot
 				return map[string]any{"Ports": taskPorts}
 			}(),
 		},
-		"DesiredState":        "running",
+		"DesiredState":        desiredState,
 		"NetworksAttachments": []any{},
 	}
 }

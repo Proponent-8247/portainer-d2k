@@ -205,7 +205,7 @@ func TestReplacementDeleteFailureDoesNotConsumeAttemptAndRetries(t *testing.T) {
 	}
 
 	failOnce := true
-	a.client.(*fake.Clientset).Fake.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+	a.client.(*fake.Clientset).PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if failOnce {
 			failOnce = false
 			return true, nil, apierrors.NewInternalError(fmt.Errorf("transient delete failure"))
