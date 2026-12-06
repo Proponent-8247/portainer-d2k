@@ -147,7 +147,7 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 		probeCtx, done := context.WithTimeout(ctx, 15*time.Second)
 		defer done()
 		out, err := exec.CommandContext(probeCtx, "kubectl", "--kubeconfig", kubeconfig, "-n", ns, "exec", pod.Name, "--", "sh", "-c",
-			`if wget -q -T 2 -O - "http://$1:8080/" | grep -q d2k-ok; then echo D2K_REACHABLE; else echo D2K_BLOCKED; fi`, "probe", host).CombinedOutput()
+			`if wget -q -T 2 -O - "http://$1:8080/" 2>/dev/null | grep -q d2k-ok; then echo D2K_REACHABLE; else echo D2K_BLOCKED; fi`, "probe", host).CombinedOutput()
 		if err != nil {
 			return false, fmt.Errorf("exec failed: %w: %s", err, out)
 		}
