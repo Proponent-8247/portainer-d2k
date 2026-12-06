@@ -127,6 +127,10 @@ func New(a *adapter.KubernetesDockerAdapter, namespace string, swarmMode bool) h
 
 	// Versioned path prefix stripping - Docker CLI sends /v1.52/containers/json etc.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := a.CheckNetworkIsolation(r.Context()); err != nil {
+			httputils.WriteErrorFrom(w, err)
+			return
+		}
 		if path := stripAPIVersion(r.URL.Path); path != r.URL.Path {
 			if err := apispec.CheckVersion(r.URL.Path[2 : len(r.URL.Path)-len(path)]); err != nil {
 				httputils.WriteErrorFrom(w, err)
