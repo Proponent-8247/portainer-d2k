@@ -53,22 +53,7 @@ jobs:
           D2K_LIVE_MIGRATION: "1"
         run: |
           export KUBECONFIG="$HOME/.kube/config"
-          go test -tags livek8s ./internal/adapter -run '^TestLiveMigrationWithServiceAccountAndInterruption        env:
-          D2K_LIVE_CILIUM: "1"
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          export KUBECONFIG="$HOME/.kube/config"
-          go test -tags livek8s ./internal/adapter -run '^TestLiveCiliumNetworkIsolation$' -v -count=1 -timeout 15m
-      - name: Diagnostics
-        if: failure()
-        run: |
-          kubectl get pods -A -o wide || true
-          kubectl get networkpolicy -A -o yaml || true
-          kubectl get events -A --sort-by=.lastTimestamp | tail -n 100 || true
-      - name: Remove outside fixture
-        if: always()
-        run: docker rm -f d2k-world || true
- -v -count=1 -timeout 7m
+          go test -tags livek8s ./internal/adapter -run '^TestLiveMigrationWithServiceAccountAndInterruption$' -v -count=1 -timeout 7m
       - name: Positive and negative live connectivity tests
         env:
           D2K_LIVE_CILIUM: "1"
