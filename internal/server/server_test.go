@@ -321,3 +321,28 @@ func TestMutualTLSReloadsProjectedSecretGenerationWithEqualMtime(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestTLSReadinessTracksInvalidMaterial(t *testing.T) {
+	dir := newPKI(t)
+	_, ready, err := reloadingMutualTLS(filepath.Join(dir, "server", "tls.crt"), filepath.Join(dir, "server", "tls.key"), filepath.Join(dir, "server", "ca.crt"))
+	if err != nil || ready() != nil {
+		t.Fatalf("valid initial TLS material unavailable: %v", err)
+	}
+	path := filepath.Join(dir, "server", "ca.crt")
+	ca, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if ready() == nil {
+		t.Fatal("readiness accepted missing CA")
+	}
+	if err := os.WriteFile(path, ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready(); err != nil {
+		t.Fatalf("readiness did not recover: %v", err)
+	}
+}
