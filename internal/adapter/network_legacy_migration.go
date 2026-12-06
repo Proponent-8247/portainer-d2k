@@ -228,6 +228,22 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context, ownLe
 	if err != nil {
 		return nil, err
 	}
+	// Mark the namespace even when no legacy network records need importing.
+	// If the import creates the annotations map, add the marker to that same
+	// operation instead of replacing the map in a later JSON patch step.
+	modeOps, err := isolationModePatch(ns.Annotations)
+	if err != nil {
+		return nil, err
+	}
+	if len(modeOps) != 0 && ns.Annotations == nil && len(snapshot.Operations) == 1 && snapshot.Operations[0].Path == "/metadata/annotations" {
+		annotations, ok := snapshot.Operations[0].Value.(map[string]string)
+		if !ok {
+			return nil, fmt.Errorf("invalid migration annotation operation")
+		}
+		annotations[isolationModeAnnotation] = isolationModeValue
+	} else {
+		snapshot.Operations = append(snapshot.Operations, modeOps...)
+	}
 	snapshot.Sources = cms.Items
 	slices.SortFunc(snapshot.Sources, func(a, b corev1.ConfigMap) int { return strings.Compare(a.Name, b.Name) })
 	slices.SortFunc(snapshot.Operations, func(a, b patchOp) int { return strings.Compare(a.Path, b.Path) })

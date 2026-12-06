@@ -330,6 +330,9 @@ func (a *KubernetesDockerAdapter) reconcileIsolationLocked(ctx context.Context) 
 			return fmt.Errorf("NetworkPolicy %q may permit traffic outside d2k isolation; remove it or exclude managed workloads", p.Name)
 		}
 	}
+	if err := a.ensureIsolationMode(ctx); err != nil {
+		return err
+	}
 	if err := a.applyIsolationPolicy(ctx, desired[isolationBaselineName]); err != nil {
 		return err
 	}
