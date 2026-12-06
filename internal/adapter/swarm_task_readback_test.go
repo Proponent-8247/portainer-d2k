@@ -15,6 +15,9 @@ func TestSwarmHealthPendingAndHistoricalTaskReadback(t *testing.T) {
 	ctx := context.Background()
 	a := newHealthcheckTestAdapter()
 	a.swarmHealthController = true
+	if err := a.acquireHealthManagerLease(ctx); err != nil {
+		t.Fatal(err)
+	}
 	dep := testSwarmDeployment("web", 3)
 	dep.UID = "12345678-1234-1234-1234-123456789abc"
 	dep.Spec.Template.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: corev1.PodConditionType(types.HealthReadinessGate)}}

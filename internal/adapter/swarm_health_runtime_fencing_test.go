@@ -1,0 +1,125 @@
+package adapter
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	dockcontainer "github.com/moby/moby/api/types/container"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+func TestHealthMonitorStatusConflictRejectsNewRuntime(t *testing.T) {
+	ctx := context.Background()
+	a := newHealthcheckTestAdapter()
+	if err := a.acquireHealthManagerLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pod := testSwarmPod("web-a", "uid-a", "web", "containerd://old", time.Now())
+	if _, err := a.client.CoreV1().Pods(a.namespace).Create(ctx, &pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	spec := dockerHealthMonitorSpec{Key: "old", PodUID: string(pod.UID), PodName: pod.Name, ContainerName: "web", ContainerID: "containerd://old"}
+	a.healthMonitors = map[string]*healthMonitorRegistration{"old": {token: 1, podUID: string(pod.UID), containerID: spec.ContainerID}}
+	a.healthCurrent = map[string]healthMonitorOwner{string(pod.UID): {key: "old", token: 1, containerID: spec.ContainerID}}
+	client := a.client.(*fake.Clientset)
+	tracker := client.Tracker()
+	resource := corev1.SchemeGroupVersion.WithResource("pods")
+	updates := 0
+	client.PrependReactor("update", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		updates++
+		if updates != 1 {
+			return false, nil, nil
+		}
+		next := pod.DeepCopy()
+		next.Status.ContainerStatuses[0].ContainerID = "containerd://new"
+		if err := tracker.Update(resource, next, a.namespace); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewConflict(resource.GroupResource(), pod.Name, fmt.Errorf("runtime changed"))
+	})
+	if err := a.setPodHealthConditionForMonitor(ctx, spec, 1, corev1.ConditionTrue, "HealthHealthy", "old runtime"); err == nil {
+		t.Fatal("stale monitor published readiness to new runtime")
+	}
+	if updates != 1 {
+		t.Fatalf("stale status update retried %d times", updates)
+	}
+}
+
+func TestSwarmLifecycleRejectsStaleGeneration(t *testing.T) {
+	ctx := context.Background()
+	a := newHealthcheckTestAdapter()
+	if err := a.acquireHealthManagerLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dep := testSwarmDeployment("web", 1)
+	current := dep.DeepCopy()
+	current.Generation++
+	if _, err := a.client.AppsV1().Deployments(a.namespace).Create(ctx, current, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.saveSwarmHealthLifecycleState(ctx, dep, newSwarmHealthLifecycleState(dep), nil); err == nil {
+		t.Fatal("stale generation wrote lifecycle state")
+	}
+}
+
+func TestSwarmReplacementDoesNotDeleteNewContainerInSamePod(t *testing.T) {
+	ctx := context.Background()
+	a := newHealthcheckTestAdapter()
+	if err := a.acquireHealthManagerLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dep := testSwarmDeployment("web", 1)
+	pod := testSwarmPod("web-a", "uid-a", "web", "containerd://old", time.Now())
+	if _, err := a.client.AppsV1().Deployments(a.namespace).Create(ctx, &dep, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.client.CoreV1().Pods(a.namespace).Create(ctx, &pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ensureSwarmSlotAssignments(ctx, dep, []corev1.Pod{pod}); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := a.beginSwarmHealthReplacement(ctx, dep, pod, 1, swarmHealthRestartPolicy{Condition: "any", MaxAttempts: 1}, &dockcontainer.Health{Status: dockcontainer.Unhealthy})
+	if err != nil || !ok {
+		t.Fatalf("begin: %v, %v", ok, err)
+	}
+	next, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Status.ContainerStatuses[0].ContainerID = "containerd://new"
+	if _, err := a.client.CoreV1().Pods(a.namespace).UpdateStatus(ctx, next, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.advancePendingSwarmReplacement(ctx, dep, 1, map[string]corev1.Pod{string(pod.UID): pod}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("new runtime was deleted: %v", err)
+	}
+	state, _, err := a.loadSwarmHealthLifecycleState(ctx, dep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := state.Slots["1"]
+	if slot.Pending != nil || len(slot.RestartHistory) != 0 || slot.CurrentContainerID != "containerd://new" {
+		t.Fatalf("stale replacement consumed state: %+v", slot)
+	}
+}
+
+func TestHealthMutationRequiresLease(t *testing.T) {
+	a := newHealthcheckTestAdapter()
+	if err := a.checkHealthLease(context.Background()); err == nil {
+		t.Fatal("empty lease identity bypassed leadership validation")
+	}
+}

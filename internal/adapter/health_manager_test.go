@@ -261,6 +261,9 @@ func TestSetPodHealthCondition(t *testing.T) {
 	}
 	a := newHealthcheckTestAdapter()
 	a.client = fake.NewSimpleClientset(pod)
+	if err := a.acquireHealthManagerLease(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := a.setPodHealthCondition(ctx, "web", corev1.ConditionFalse, "HealthStarting", "starting"); err != nil {
 		t.Fatalf("set starting condition: %v", err)

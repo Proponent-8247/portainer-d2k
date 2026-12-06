@@ -60,7 +60,6 @@ func (a *KubernetesDockerAdapter) acquireHealthManagerLease(ctx context.Context)
 				},
 			}, metav1.CreateOptions{})
 			if createErr == nil {
-
 				return nil
 			}
 			if apierrors.IsAlreadyExists(createErr) || apierrors.IsConflict(createErr) {
@@ -95,7 +94,6 @@ func (a *KubernetesDockerAdapter) acquireHealthManagerLease(ctx context.Context)
 
 		_, updateErr := a.client.CoordinationV1().Leases(a.namespace).Update(ctx, copyLease, metav1.UpdateOptions{})
 		if updateErr == nil {
-
 			return nil
 		}
 		if apierrors.IsConflict(updateErr) {
@@ -107,6 +105,9 @@ func (a *KubernetesDockerAdapter) acquireHealthManagerLease(ctx context.Context)
 }
 
 func (a *KubernetesDockerAdapter) healthManagerLeaseOwned(ctx context.Context) error {
+	if a.healthLeaseID == "" {
+		return fmt.Errorf("health manager has no lease identity")
+	}
 	lease, err := a.client.CoordinationV1().Leases(a.namespace).Get(ctx, healthManagerLeaseName, metav1.GetOptions{})
 	if err != nil {
 		return err
@@ -129,6 +130,9 @@ func (a *KubernetesDockerAdapter) renewHealthManagerLease(ctx context.Context) e
 		if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != a.healthLeaseID {
 			return fmt.Errorf("health manager lease ownership lost")
 		}
+		if leaseExpired(lease, time.Now()) {
+			return fmt.Errorf("health manager lease expired before renewal")
+		}
 		copyLease := lease.DeepCopy()
 		now := metav1.NewMicroTime(time.Now())
 		durationSeconds := int32(healthManagerLeaseDuration / time.Second)
@@ -136,7 +140,6 @@ func (a *KubernetesDockerAdapter) renewHealthManagerLease(ctx context.Context) e
 		copyLease.Spec.RenewTime = &now
 		_, err = a.client.CoordinationV1().Leases(a.namespace).Update(ctx, copyLease, metav1.UpdateOptions{})
 		if err == nil {
-
 			return nil
 		}
 		if apierrors.IsConflict(err) {
@@ -150,7 +153,6 @@ func (a *KubernetesDockerAdapter) renewHealthManagerLease(ctx context.Context) e
 func (a *KubernetesDockerAdapter) runHealthManagerLease(ctx context.Context, cancel context.CancelFunc) {
 	ticker := time.NewTicker(healthManagerLeaseRenewEvery)
 	defer ticker.Stop()
-	lastSuccess := time.Now()
 
 	for {
 		select {
@@ -164,13 +166,11 @@ func (a *KubernetesDockerAdapter) runHealthManagerLease(ctx context.Context, can
 		renewCancel()
 		if err != nil {
 			log.Warn().Err(err).Msg("health manager lease renewal failed")
-			if time.Since(lastSuccess) >= healthManagerLeaseDuration-healthManagerLeaseRenewEvery {
-				cancel()
-				return
-			}
-			continue
+			// A failed renewal is an uncertain ownership boundary. Stop
+			// mutations immediately rather than relying on wall-clock grace.
+			cancel()
+			return
 		}
-		lastSuccess = time.Now()
 	}
 }
 
@@ -197,13 +197,10 @@ func (a *KubernetesDockerAdapter) releaseHealthManagerLease(ctx context.Context)
 	_ = a.client.CoordinationV1().Leases(a.namespace).Delete(ctx, healthManagerLeaseName, options)
 }
 
-// checkHealthLease fences controller mutations. The empty identity is used by isolated unit tests only.
+// checkHealthLease requires live leadership for every controller mutation.
 func (a *KubernetesDockerAdapter) checkHealthLease(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if a.healthLeaseID == "" {
-		return nil
 	}
 	return a.healthManagerLeaseOwned(ctx)
 }

@@ -37,6 +37,7 @@ type swarmHealthLifecycleState struct {
 	ServiceUID        string                           `json:"serviceUID"`
 	ServiceGeneration int64                            `json:"serviceGeneration"`
 	Slots             map[string]*swarmHealthSlotState `json:"slots"`
+	generationChanged bool
 }
 
 type swarmHealthSlotState struct {
@@ -161,8 +162,12 @@ func (a *KubernetesDockerAdapter) loadSwarmHealthLifecycleState(
 		state.Slots = map[string]*swarmHealthSlotState{}
 	}
 	state.ServiceUID = string(deployment.UID)
+	if state.ServiceGeneration > deployment.Generation {
+		return nil, cm, fmt.Errorf("%w: stale service generation for %q", errCorruptSwarmHealthState, deployment.Name)
+	}
 	if state.ServiceGeneration != deployment.Generation {
 		state.ServiceGeneration = deployment.Generation
+		state.generationChanged = true
 		for _, slot := range state.Slots {
 			if slot == nil {
 				continue
@@ -181,7 +186,7 @@ func (a *KubernetesDockerAdapter) saveSwarmHealthLifecycleState(
 	state *swarmHealthLifecycleState,
 	cm *corev1.ConfigMap,
 ) (*corev1.ConfigMap, error) {
-	if err := a.checkHealthLease(ctx); err != nil {
+	if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
 		return nil, err
 	}
 	raw, err := json.Marshal(state)
@@ -220,6 +225,9 @@ func (a *KubernetesDockerAdapter) mutateSwarmHealthLifecycleState(
 	mutate func(*swarmHealthLifecycleState) (bool, error),
 ) (*swarmHealthLifecycleState, error) {
 	for attempt := 0; attempt < 5; attempt++ {
+		if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
+			return nil, err
+		}
 		state, cm, err := a.loadSwarmHealthLifecycleState(ctx, deployment)
 		if err != nil {
 			return nil, err
@@ -228,7 +236,7 @@ func (a *KubernetesDockerAdapter) mutateSwarmHealthLifecycleState(
 		if err != nil {
 			return nil, err
 		}
-		if !changed {
+		if !changed && !state.generationChanged {
 			return state, nil
 		}
 		if _, err := a.saveSwarmHealthLifecycleState(ctx, deployment, state, cm); err != nil {
@@ -292,10 +300,22 @@ func targetContainerID(pod corev1.Pod, workloadName string) string {
 	return status.ContainerID
 }
 
-func (a *KubernetesDockerAdapter) patchPodSwarmSlot(ctx context.Context, pod corev1.Pod, slot int) error {
+func (a *KubernetesDockerAdapter) patchPodSwarmSlot(ctx context.Context, deployment appsv1.Deployment, pod corev1.Pod, slot int) error {
+	if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
+		return err
+	}
+	current, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if current.UID != pod.UID || current.DeletionTimestamp != nil {
+		return fmt.Errorf("pod identity changed before Swarm slot assignment")
+	}
 	cost := strconv.Itoa(-slot)
 	patch := map[string]any{
 		"metadata": map[string]any{
+			"uid":             current.UID,
+			"resourceVersion": current.ResourceVersion,
 			"labels": map[string]string{
 				types.LabelSwarmSlot: strconv.Itoa(slot),
 			},
@@ -306,6 +326,9 @@ func (a *KubernetesDockerAdapter) patchPodSwarmSlot(ctx context.Context, pod cor
 	}
 	raw, err := json.Marshal(patch)
 	if err != nil {
+		return err
+	}
+	if err := a.checkHealthLease(ctx); err != nil {
 		return err
 	}
 	_, err = a.client.CoreV1().Pods(a.namespace).Patch(ctx, pod.Name, k8stypes.MergePatchType, raw, metav1.PatchOptions{})
@@ -438,6 +461,10 @@ func (a *KubernetesDockerAdapter) ensureSwarmSlotAssignments(
 				continue
 			}
 			slot := state.ensureSlot(slotNumber)
+			// A stale Pod label is not authority over an in-flight replacement.
+			if slot.Pending != nil || (slot.CurrentPodUID != "" && slot.CurrentPodUID != uid) {
+				continue
+			}
 			slot.CurrentPodUID = uid
 			slot.CurrentPodName = pod.Name
 			slot.CurrentContainerID = targetContainerID(pod, deployment.Name)
@@ -582,7 +609,7 @@ func (a *KubernetesDockerAdapter) ensureSwarmSlotAssignments(
 		if parseSwarmSlotLabel(pod) == slot.Slot && pod.Annotations[podDeletionCostAnnotation] == strconv.Itoa(-slot.Slot) {
 			continue
 		}
-		if err := a.patchPodSwarmSlot(ctx, pod, slot.Slot); err != nil && !apierrors.IsNotFound(err) {
+		if err := a.patchPodSwarmSlot(ctx, deployment, pod, slot.Slot); err != nil && !apierrors.IsNotFound(err) {
 			return state, err
 		}
 	}
@@ -789,7 +816,7 @@ func (a *KubernetesDockerAdapter) reconcileSwarmDeploymentHealth(
 		}
 		health := a.healthStateForPod(pod)
 		if healthStateIsUnhealthy(health) {
-			if err := a.setPodHealthConditionForUID(ctx, pod.Name, string(pod.UID), corev1.ConditionFalse, "HealthUnhealthy", "Docker healthcheck is unhealthy"); err != nil {
+			if err := a.setPodHealthConditionForRuntime(ctx, pod, deployment.Name, slot.CurrentContainerID, corev1.ConditionFalse, "HealthUnhealthy", "Docker healthcheck is unhealthy"); err != nil {
 				continue
 			}
 			if slot.Pending == nil {
@@ -812,9 +839,9 @@ func (a *KubernetesDockerAdapter) reconcileSwarmDeploymentHealth(
 
 		if health != nil && health.Status == dockertypes.Healthy {
 			if slot.ActivationNotBefore > time.Now().UnixNano() {
-				_ = a.setPodHealthConditionForUID(ctx, pod.Name, string(pod.UID), corev1.ConditionFalse, "RestartDelay", "Swarm restart delay has not elapsed")
+				_ = a.setPodHealthConditionForRuntime(ctx, pod, deployment.Name, slot.CurrentContainerID, corev1.ConditionFalse, "RestartDelay", "Swarm restart delay has not elapsed")
 			} else {
-				_ = a.setPodHealthConditionForUID(ctx, pod.Name, string(pod.UID), corev1.ConditionTrue, "HealthHealthy", "Docker healthcheck is healthy")
+				_ = a.setPodHealthConditionForRuntime(ctx, pod, deployment.Name, slot.CurrentContainerID, corev1.ConditionTrue, "HealthHealthy", "Docker healthcheck is healthy")
 				if slot.ActivationNotBefore != 0 {
 					_, _ = a.mutateSwarmHealthLifecycleState(ctx, deployment, func(current *swarmHealthLifecycleState) (bool, error) {
 						currentSlot := current.Slots[slotKey(slotNumber)]
@@ -906,7 +933,7 @@ func (a *KubernetesDockerAdapter) advancePendingSwarmReplacement(
 	ctx context.Context,
 	deployment appsv1.Deployment,
 	slotNumber int,
-	podsByUID map[string]corev1.Pod,
+	_ map[string]corev1.Pod,
 ) error {
 	state, _, err := a.loadSwarmHealthLifecycleState(ctx, deployment)
 	if err != nil {
@@ -918,21 +945,52 @@ func (a *KubernetesDockerAdapter) advancePendingSwarmReplacement(
 	}
 	pending := *slot.Pending
 
-	if err := a.healthManagerLeaseOwned(ctx); err != nil {
+	if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
 		return err
 	}
-	if pod, ok := podsByUID[pending.FailedPodUID]; ok {
-		if err := a.setPodHealthConditionForUID(ctx, pod.Name, pending.FailedPodUID, corev1.ConditionFalse, "HealthUnhealthy", "Docker healthcheck is unhealthy"); err != nil {
+	// A LIST snapshot is not proof of absence. Read the failed Pod directly,
+	// then fence both UID and resourceVersion on its destructive operation.
+	pod, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, pending.FailedPodName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil {
+		if string(pod.UID) != pending.FailedPodUID {
+			return fmt.Errorf("failed Pod name now belongs to a different UID")
+		}
+		actualID := targetContainerID(*pod, deployment.Name)
+		if actualID == "" {
+			return fmt.Errorf("failed Pod runtime is not currently observable")
+		}
+		if actualID != pending.FailedContainerID {
+			// A kubelet container restart superseded the old failure. Cancel
+			// only this uncommitted intent; never charge or delete the new runtime.
+			_, err := a.mutateSwarmHealthLifecycleState(ctx, deployment, func(current *swarmHealthLifecycleState) (bool, error) {
+				currentSlot := current.Slots[slotKey(slotNumber)]
+				if currentSlot == nil || currentSlot.Pending == nil || currentSlot.Pending.FailedTaskID != pending.FailedTaskID || currentSlot.Pending.DeleteCommittedAt != 0 {
+					return false, nil
+				}
+				currentSlot.Pending = nil
+				currentSlot.CurrentContainerID = actualID
+				return true, nil
+			})
 			return err
 		}
-		if err := a.healthManagerLeaseOwned(ctx); err != nil {
+		if err := a.setPodHealthConditionForRuntime(ctx, *pod, deployment.Name, pending.FailedContainerID, corev1.ConditionFalse, "HealthUnhealthy", "Docker healthcheck is unhealthy"); err != nil {
 			return err
 		}
-		// The listed failed Pod may have been replaced under the same name.
-		// Let the Kubernetes API server reject deletion if its UID changed.
-		uid := k8stypes.UID(pending.FailedPodUID)
+		pod, err = a.client.CoreV1().Pods(a.namespace).Get(ctx, pending.FailedPodName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if string(pod.UID) != pending.FailedPodUID || targetContainerID(*pod, deployment.Name) != pending.FailedContainerID {
+			return fmt.Errorf("failed Pod runtime changed before deletion")
+		}
+		if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
+			return err
+		}
 		options := metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: &uid},
+			Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion},
 		}
 		if err := a.client.CoreV1().Pods(a.namespace).Delete(ctx, pod.Name, options); err != nil && !apierrors.IsNotFound(err) {
 			return err
@@ -983,4 +1041,21 @@ func (a *KubernetesDockerAdapter) swarmLifecycleStateForDeployment(
 ) (*swarmHealthLifecycleState, error) {
 	state, _, err := a.loadSwarmHealthLifecycleState(ctx, deployment)
 	return state, err
+}
+
+// verifySwarmDeployment rejects a stale generation or a recreated service
+// before a lifecycle mutation. ConfigMap resourceVersion provides the second
+// optimistic fence. These checks are not a cross-object Kubernetes transaction.
+func (a *KubernetesDockerAdapter) verifySwarmDeployment(ctx context.Context, expected appsv1.Deployment) error {
+	if err := a.checkHealthLease(ctx); err != nil {
+		return err
+	}
+	current, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, expected.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if current.UID != expected.UID || current.Generation != expected.Generation || current.DeletionTimestamp != nil || current.Labels[types.LabelManagedBy] != types.LabelManagedByValue || current.Labels[types.LabelSwarmManagedBy] != types.LabelSwarmManagedByValue {
+		return fmt.Errorf("service %q identity or generation changed", expected.Name)
+	}
+	return a.checkHealthLease(ctx)
 }

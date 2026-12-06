@@ -131,7 +131,11 @@ func (a *KubernetesDockerAdapter) StartHealthManager(parent context.Context) err
 	}
 	a.healthMu.Unlock()
 
-	if err := a.acquireHealthManagerLease(parent); err != nil {
+	// A new start gets a new fencing identity, even on the same adapter.
+	a.healthLeaseID = newHealthManagerIdentity()
+	leaseCtx, cancelLease := context.WithTimeout(parent, 5*time.Second)
+	defer cancelLease()
+	if err := a.acquireHealthManagerLease(leaseCtx); err != nil {
 		return err
 	}
 
@@ -427,6 +431,9 @@ func (a *KubernetesDockerAdapter) monitorDockerHealth(
 		case <-timer.C:
 		}
 
+		if err := a.verifyHealthMonitorRuntime(ctx, spec, token); err != nil {
+			return
+		}
 		result := a.runDockerHealthCommand(ctx, spec)
 		if ctx.Err() != nil || !a.monitorOwns(spec, token) {
 			return
@@ -695,6 +702,28 @@ func podHealthConditionReady(pod corev1.Pod) bool {
 	return false
 }
 
+func (a *KubernetesDockerAdapter) verifyHealthMonitorRuntime(ctx context.Context, spec dockerHealthMonitorSpec, token uint64) error {
+	if err := a.checkHealthLease(ctx); err != nil {
+		return err
+	}
+	pod, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, spec.PodName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	return a.validateHealthMonitorPod(pod, spec, token)
+}
+
+func (a *KubernetesDockerAdapter) validateHealthMonitorPod(pod *corev1.Pod, spec dockerHealthMonitorSpec, token uint64) error {
+	if !a.monitorOwns(spec, token) || string(pod.UID) != spec.PodUID || pod.DeletionTimestamp != nil {
+		return context.Canceled
+	}
+	cs, ok := containerStatusByName(*pod, spec.ContainerName)
+	if !ok || cs.ContainerID != spec.ContainerID || cs.State.Running == nil {
+		return context.Canceled
+	}
+	return nil
+}
+
 func (a *KubernetesDockerAdapter) setPodHealthConditionForMonitor(
 	ctx context.Context,
 	spec dockerHealthMonitorSpec,
@@ -703,24 +732,9 @@ func (a *KubernetesDockerAdapter) setPodHealthConditionForMonitor(
 	reason string,
 	message string,
 ) error {
-	if !a.monitorOwns(spec, token) {
-		return context.Canceled
-	}
-	pod, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, spec.PodName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if string(pod.UID) != spec.PodUID {
-		return context.Canceled
-	}
-	containerStatus, ok := containerStatusByName(*pod, spec.ContainerName)
-	if !ok || containerStatus.ContainerID != spec.ContainerID {
-		return context.Canceled
-	}
-	if !a.monitorOwns(spec, token) {
-		return context.Canceled
-	}
-	return a.setPodHealthConditionForUID(ctx, spec.PodName, spec.PodUID, status, reason, message)
+	return a.updatePodHealthCondition(ctx, spec.PodName, spec.PodUID, status, reason, message, func(pod *corev1.Pod) error {
+		return a.validateHealthMonitorPod(pod, spec, token)
+	})
 }
 
 func (a *KubernetesDockerAdapter) setPodHealthCondition(
@@ -743,7 +757,22 @@ func (a *KubernetesDockerAdapter) setPodHealthConditionForUID(
 	reason string,
 	message string,
 ) error {
+	return a.updatePodHealthCondition(ctx, podName, expectedUID, status, reason, message, nil)
+}
+
+// updatePodHealthCondition repeats identity and leadership checks on every
+// resourceVersion conflict. A prior successful GET is not a mutation fence.
+func (a *KubernetesDockerAdapter) updatePodHealthCondition(
+	ctx context.Context,
+	podName, expectedUID string,
+	status corev1.ConditionStatus,
+	reason, message string,
+	validate func(*corev1.Pod) error,
+) error {
 	for attempt := 0; attempt < 5; attempt++ {
+		if err := a.checkHealthLease(ctx); err != nil {
+			return err
+		}
 		pod, err := a.client.CoreV1().Pods(a.namespace).Get(ctx, podName, metav1.GetOptions{})
 		if err != nil {
 			return err
@@ -752,6 +781,11 @@ func (a *KubernetesDockerAdapter) setPodHealthConditionForUID(
 			return fmt.Errorf("health readiness update rejected for Pod %q: expected UID %q, got %q", podName, expectedUID, pod.UID)
 		}
 
+		if validate != nil {
+			if err := validate(pod); err != nil {
+				return err
+			}
+		}
 		now := metav1.Now()
 		found := false
 		changed := false
@@ -791,6 +825,11 @@ func (a *KubernetesDockerAdapter) setPodHealthConditionForUID(
 		if err := a.checkHealthLease(ctx); err != nil {
 			return err
 		}
+		if validate != nil {
+			if err := validate(pod); err != nil {
+				return err
+			}
+		}
 		if _, err := a.client.CoreV1().Pods(a.namespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
 			if apierrors.IsConflict(err) {
 				continue
@@ -812,4 +851,16 @@ func (a *KubernetesDockerAdapter) HealthManagerDone() <-chan struct{} {
 	a.healthLifecycleMu.Lock()
 	defer a.healthLifecycleMu.Unlock()
 	return a.healthLoopDone
+}
+
+// setPodHealthConditionForRuntime is the reconciler counterpart to the monitor
+// token check: a different target container in the same Pod is a new runtime.
+func (a *KubernetesDockerAdapter) setPodHealthConditionForRuntime(ctx context.Context, pod corev1.Pod, containerName, expectedID string, status corev1.ConditionStatus, reason, message string) error {
+	return a.updatePodHealthCondition(ctx, pod.Name, string(pod.UID), status, reason, message, func(current *corev1.Pod) error {
+		cs, ok := containerStatusByName(*current, containerName)
+		if current.DeletionTimestamp != nil || !ok || expectedID == "" || cs.ContainerID != expectedID || cs.State.Running == nil {
+			return context.Canceled
+		}
+		return nil
+	})
 }

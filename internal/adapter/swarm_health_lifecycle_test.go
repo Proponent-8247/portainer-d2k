@@ -74,6 +74,12 @@ func TestSwarmSlotsRemainStableAcrossReplacement(t *testing.T) {
 	ctx := context.Background()
 	a := newHealthcheckTestAdapter()
 	dep := testSwarmDeployment("web", 3)
+	if err := a.acquireHealthManagerLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.client.AppsV1().Deployments(a.namespace).Create(ctx, &dep, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	base := time.Now().Add(-time.Minute)
 	pods := []corev1.Pod{
 		testSwarmPod("web-a", "uid-a", "web", "containerd://a", base),
