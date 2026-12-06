@@ -1,0 +1,32 @@
+# Optional candidate permissions; do not activate until CNI and admission
+# acceptance is complete. Change namespace and subject together.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: d2k-network-isolation
+  namespace: d2k
+rules:
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["d2k-network-isolation"]
+    verbs: ["get", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: d2k-network-isolation
+  namespace: d2k
+subjects:
+  - kind: ServiceAccount
+    name: d2k
+    namespace: d2k
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: d2k-network-isolation

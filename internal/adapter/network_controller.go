@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -23,8 +24,14 @@ import (
 )
 
 type networkIsolationController struct {
-	mu    sync.Mutex
-	world []networkingv1.NetworkPolicyPeer
+	mu        sync.Mutex
+	lifecycle sync.Mutex
+	world     []networkingv1.NetworkPolicyPeer
+	active    atomic.Bool
+	leaseID   string
+	cancel    context.CancelFunc
+	leaseDone chan struct{}
+	runDone   chan struct{}
 }
 
 func (a *KubernetesDockerAdapter) lockIsolation() func() {
@@ -141,11 +148,14 @@ func foreignPolicyExcludesD2K(p networkingv1.NetworkPolicy) bool {
 func (a *KubernetesDockerAdapter) applyIsolationPolicy(ctx context.Context, desired *networkingv1.NetworkPolicy) error {
 	api := a.client.NetworkingV1().NetworkPolicies(a.namespace)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := ctx.Err(); err != nil {
+		if err := a.checkIsolationLease(ctx); err != nil {
 			return err
 		}
 		current, err := api.Get(ctx, desired.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
+			if err := a.checkIsolationLease(ctx); err != nil {
+				return err
+			}
 			_, err = api.Create(ctx, desired, metav1.CreateOptions{})
 			return err
 		}
@@ -160,6 +170,9 @@ func (a *KubernetesDockerAdapter) applyIsolationPolicy(ctx context.Context, desi
 		}
 		next := current.DeepCopy()
 		next.Spec = *desired.Spec.DeepCopy()
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
 		_, err = api.Update(ctx, next, metav1.UpdateOptions{})
 		return err
 	})
@@ -177,6 +190,9 @@ func (a *KubernetesDockerAdapter) deleteIsolationPolicy(ctx context.Context, nam
 	if !ownedIsolationPolicy(p) {
 		return fmt.Errorf("refusing to delete foreign NetworkPolicy %q", name)
 	}
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return err
+	}
 	err = api.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID, ResourceVersion: &p.ResourceVersion}})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -190,6 +206,9 @@ func (a *KubernetesDockerAdapter) deleteIsolationPolicy(ctx context.Context, nam
 func (a *KubernetesDockerAdapter) revokeIsolationMembership(ctx context.Context, d appsv1.Deployment, remaining []string) error {
 	if a.isolation == nil {
 		return nil
+	}
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return err
 	}
 	old, err := strictIsolationMembership(d)
 	if err != nil {
@@ -214,13 +233,81 @@ func (a *KubernetesDockerAdapter) InitializeNetworkIsolation(ctx context.Context
 	if a.isolation == nil {
 		return nil
 	}
-	defer a.lockIsolation()()
-	return a.reconcileIsolationLocked(ctx)
+	controller := a.isolation
+	controller.lifecycle.Lock()
+	defer controller.lifecycle.Unlock()
+	if controller.leaseID != "" {
+		return fmt.Errorf("network isolation controller cannot be initialized twice; create a new adapter")
+	}
+	controller.leaseID = string(uuid.NewUUID())
+	acquireCtx, done := context.WithTimeout(ctx, 5*time.Second)
+	err := a.acquireIsolationLease(acquireCtx)
+	done()
+	if err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	controller.cancel = cancel
+	controller.leaseDone = make(chan struct{})
+	controller.runDone = make(chan struct{})
+	controller.active.Store(true)
+	go func() {
+		defer close(controller.leaseDone)
+		a.runIsolationLease(runCtx, cancel)
+	}()
+	unlock := a.lockIsolation()
+	err = a.reconcileIsolationLocked(runCtx)
+	unlock()
+	if err != nil {
+		controller.active.Store(false)
+		cancel()
+		<-controller.leaseDone
+		close(controller.runDone)
+		releaseCtx, releaseDone := context.WithTimeout(context.Background(), 5*time.Second)
+		defer releaseDone()
+		a.releaseIsolationLease(releaseCtx)
+		controller.cancel = nil
+		return err
+	}
+	go func() {
+		defer close(controller.runDone)
+		defer cancel()
+		defer controller.active.Store(false)
+		a.RunNetworkIsolation(runCtx)
+	}()
+	return nil
+}
+
+// StopNetworkIsolation drains both loops and locally serialized mutations
+// before releasing the Lease. It never deletes policies on shutdown.
+func (a *KubernetesDockerAdapter) StopNetworkIsolation() {
+	if a.isolation == nil {
+		return
+	}
+	controller := a.isolation
+	controller.lifecycle.Lock()
+	defer controller.lifecycle.Unlock()
+	if controller.cancel == nil {
+		return
+	}
+	controller.active.Store(false)
+	controller.cancel()
+	<-controller.runDone
+	<-controller.leaseDone
+	unlock := a.lockIsolation()
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	a.releaseIsolationLease(ctx)
+	controller.cancel = nil
 }
 
 func (a *KubernetesDockerAdapter) reconcileIsolationLocked(ctx context.Context) error {
 	if a.isolation == nil {
 		return nil
+	}
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return err
 	}
 	records, err := a.networkRecords(ctx)
 	if err != nil {
@@ -281,7 +368,8 @@ func (a *KubernetesDockerAdapter) RunNetworkIsolation(ctx context.Context) {
 			err := a.reconcileIsolationLocked(ctx)
 			unlock()
 			if err != nil && ctx.Err() == nil {
-				log.Error().Err(err).Msg("Network isolation reconciliation failed")
+				log.Error().Err(err).Msg("Network isolation reconciliation failed; controller stopped")
+				return
 			}
 		}
 	}
@@ -301,6 +389,9 @@ func (a *KubernetesDockerAdapter) networkSummary(r networkRecord) NetworkSummary
 }
 
 func (a *KubernetesDockerAdapter) removeIsolatedNetwork(ctx context.Context, ref string) error {
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return err
+	}
 	for _, name := range []string{"bridge", "host", "none", "ingress", "default", a.namespace} {
 		if ref == name || ref == networkIDForName(name, a.namespace) {
 			return errdefs.Forbidden(fmt.Errorf("network %q is predefined", ref))
@@ -393,6 +484,9 @@ func (a *KubernetesDockerAdapter) changeIsolatedMembership(ctx context.Context, 
 			return err
 		}
 		d.Annotations[types.AnnotationNetworks] = string(raw)
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
 		_, err = api.Update(ctx, d, metav1.UpdateOptions{})
 		return err
 	})

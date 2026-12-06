@@ -23,7 +23,7 @@ func TestLegacyMigrationPreviewIsReadOnlyAndConfirmationBound(t *testing.T) {
 	d.Spec.Template.Labels[types.LabelSwarmManagedBy] = types.LabelSwarmManagedByValue
 	svc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: testNamespace, UID: "service-uid", ResourceVersion: "1", Labels: map[string]string{types.LabelManagedBy: types.LabelManagedByValue, types.LabelSwarmService: "web"}},
-		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, Selector: map[string]string{"app": "web"}, Ports: []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP}}},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, Selector: map[string]string{"app": "web"}, Ports: []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP}}},
 	}
 	a, client := newTestAdapter(t, ns, &cm, &d, svc)
 	world, err := parseIsolationCIDRs("10.244.0.0/16", "10.96.0.0/12", "")

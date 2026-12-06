@@ -794,6 +794,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 	}
 	warnings = append(warnings, admissionWarnings...)
 
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return nil, err
+	}
 	created, err := a.client.AppsV1().Deployments(a.namespace).Create(ctx, deployment, metav1.CreateOptions{})
 	if err != nil {
 		if errors.IsAlreadyExists(err) {
@@ -1070,6 +1073,9 @@ func (a *KubernetesDockerAdapter) SwarmInspectService(ctx context.Context, id st
 // The version query param is advisory only - we don't enforce it but we don't reject it.
 func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id string, body io.Reader) error {
 	defer a.lockIsolation()()
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return err
+	}
 	var spec swarmServiceSpec
 	if err := json.NewDecoder(body).Decode(&spec); err != nil {
 		return errdefs.InvalidParameter(fmt.Errorf("invalid service update spec: %w", err))

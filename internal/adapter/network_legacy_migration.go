@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -181,6 +183,13 @@ func (a *KubernetesDockerAdapter) PlanLegacyNetworkIsolation(ctx context.Context
 func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context) (*legacyMigrationSnapshot, error) {
 	if a.isolation == nil {
 		return nil, fmt.Errorf("migration requires isolation configuration")
+	}
+	lease, err := a.client.CoordinationV1().Leases(a.namespace).Get(ctx, isolationLeaseName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	if err == nil && lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && !isolationLeaseExpired(lease, time.Now()) {
+		return nil, fmt.Errorf("stop the active isolation controller before migration")
 	}
 	ns, err := a.client.CoreV1().Namespaces().Get(ctx, a.namespace, metav1.GetOptions{})
 	if err != nil {
