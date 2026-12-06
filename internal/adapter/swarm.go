@@ -928,13 +928,14 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 		},
 		Spec: clusterSvcSpec,
 	}
+	a.bindIsolationService(clusterSvc, created)
 	if _, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, clusterSvc, metav1.CreateOptions{}); svcErr != nil {
 		if !errors.IsAlreadyExists(svcErr) {
-			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{})
+			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
 			return nil, fmt.Errorf("unable to create DNS service for %q: %w", name, svcErr)
 		}
 		if claimErr := a.claimDNSService(ctx, clusterSvc, name); claimErr != nil {
-			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{})
+			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
 			return nil, claimErr
 		}
 	}
@@ -972,6 +973,7 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 					Ports:    lbPorts,
 				},
 			}
+			a.bindIsolationService(lbSvc, created)
 			if _, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, lbSvc, metav1.CreateOptions{}); svcErr != nil {
 				warnings = append(warnings, fmt.Sprintf("d2k: unable to create LoadBalancer service for %q: %s", name, svcErr))
 			}
@@ -1001,6 +1003,16 @@ func (a *KubernetesDockerAdapter) claimDNSService(ctx context.Context, svc *core
 	}
 
 	owner := existing.Labels[types.LabelSwarmService]
+	if a.isolation != nil {
+		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, deployName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if owner != deployName || !serviceBoundToDeployment(existing, d) {
+			return errdefs.Conflict(fmt.Errorf("DNS Service %q is not bound to this workload identity", svc.Name))
+		}
+		return nil
+	}
 	if owner == deployName {
 		return nil
 	}
@@ -1171,7 +1183,7 @@ func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id str
 			})
 			if err == nil {
 				for _, s := range svcs.Items {
-					if a.isolation != nil && s.Labels[isolationMemberLabel] != d.Labels[isolationMemberLabel] {
+					if a.isolation != nil && !serviceBoundToDeployment(&s, &d) {
 						continue
 					}
 					_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, s.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.UID}})

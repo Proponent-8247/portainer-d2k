@@ -297,7 +297,7 @@ func (a *KubernetesDockerAdapter) networkSummary(r networkRecord) NetworkSummary
 }
 
 func (a *KubernetesDockerAdapter) removeIsolatedNetwork(ctx context.Context, ref string) error {
-	for _, name := range []string{"bridge", "host", "none", "ingress", a.namespace} {
+	for _, name := range []string{"bridge", "host", "none", "ingress", "default", a.namespace} {
 		if ref == name || ref == networkIDForName(name, a.namespace) {
 			return errdefs.Forbidden(fmt.Errorf("network %q is predefined", ref))
 		}
