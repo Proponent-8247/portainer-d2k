@@ -1,0 +1,98 @@
+package adapter
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/portainer/d2k/internal/types"
+)
+
+func TestIsolationScaleConflictCannotRebindWorkload(t *testing.T) {
+	ctx := context.Background()
+	old := isolationDeployment("web", "old-token", `["bridge"]`)
+	old.UID, old.ResourceVersion = "old-uid", "1"
+	zero := int32(0)
+	old.Spec.Replicas = &zero
+	a, client := newTestAdapter(t, &old)
+	world, err := parseIsolationCIDRs("10.244.0.0/16", "10.96.0.0/12", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.isolation = &networkIsolationController{world: world}
+	if err := a.InitializeNetworkIsolation(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer a.StopNetworkIsolation()
+	ctx, err = a.pinIsolationMutation(ctx, &old, "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := old.DeepCopy()
+	replacement.UID, replacement.ResourceVersion = "new-uid", "2"
+	replacement.Labels[isolationMemberLabel] = "new-token"
+	replacement.Spec.Template.Labels[isolationMemberLabel] = "new-token"
+	resource := appsv1.SchemeGroupVersion.WithResource("deployments")
+	updates := 0
+	client.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updates++
+		if updates != 1 {
+			return false, nil, nil
+		}
+		if err := client.Tracker().Update(resource, replacement, testNamespace); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewConflict(resource.GroupResource(), old.Name, fmt.Errorf("workload recreated"))
+	})
+	if err := a.scaleDeployment(ctx, "web", 1); err == nil {
+		t.Fatal("stale lifecycle retry succeeded")
+	}
+	if updates != 1 {
+		t.Fatalf("stale operation attempted %d updates", updates)
+	}
+	current, err := client.AppsV1().Deployments(testNamespace).Get(ctx, old.Name, metav1.GetOptions{})
+	if err != nil || current.UID != replacement.UID || current.Spec.Replicas == nil || *current.Spec.Replicas != 0 {
+		t.Fatalf("replacement workload mutated: %v %v", current, err)
+	}
+	if err := a.annotate(ctx, old.Name, map[string]*string{types.AnnotationRestarting: ptr("stale")}); err == nil {
+		t.Fatal("stale deferred annotation accepted")
+	}
+}
+
+func TestIsolationLifecyclePodOwnership(t *testing.T) {
+	ctx := context.Background()
+	d := isolationDeployment("web", "web-token", `["bridge"]`)
+	d.UID = "web-uid"
+	labels := map[string]string{"app": d.Name, types.LabelManagedBy: types.LabelManagedByValue, isolationMemberLabel: "web-token"}
+	owned := corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "owned", Namespace: testNamespace, Labels: labels,
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: d.Name, UID: d.UID, Controller: ptr(true)}},
+	}}
+	stale := owned.DeepCopy()
+	stale.Name = "stale"
+	stale.OwnerReferences[0].UID = "old-uid"
+	unowned := owned.DeepCopy()
+	unowned.Name, unowned.OwnerReferences = "unowned", nil
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: testNamespace, UID: "rs-uid", OwnerReferences: owned.OwnerReferences}}
+	child := owned.DeepCopy()
+	child.Name = "replica"
+	child.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: ptr(true)}}
+	a, _ := newTestAdapter(t, &d, &owned, stale, unowned, rs, child)
+	a.isolation = &networkIsolationController{}
+	list, err := a.lifecyclePods(ctx, &d)
+	if err != nil || len(list.Items) != 2 {
+		t.Fatalf("ownership filter: %v %v", list, err)
+	}
+	for _, pod := range list.Items {
+		if pod.Name != "owned" && pod.Name != "replica" {
+			t.Fatalf("unexpected Pod %q", pod.Name)
+		}
+	}
+}
