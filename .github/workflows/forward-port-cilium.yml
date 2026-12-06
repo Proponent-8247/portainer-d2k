@@ -1,0 +1,62 @@
+name: Forward-port Cilium network acceptance
+on:
+  push:
+    branches:
+      - feature/network-isolation-1.3.1
+      - integration/1.3.1
+    paths:
+      - '**/*.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'deploy/**'
+      - '.github/workflows/forward-port-cilium.yml'
+      - '.github/ci/kind-cilium.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cilium-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: go.mod
+      - uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc
+        with:
+          version: v0.31.0
+          node_image: kindest/node:v1.35.0
+          config: .github/ci/kind-cilium.yaml
+          cluster_name: d2k-cilium
+          wait: 0s
+      - name: Install pinned Cilium release
+        run: |
+          helm install cilium oci://quay.io/cilium/charts/cilium --version 1.20.5 --namespace kube-system --set ipam.mode=kubernetes --set kubeProxyReplacement=false --wait --timeout 8m
+          kubectl wait nodes --all --for=condition=Ready --timeout=300s
+          kubectl -n kube-system rollout status daemonset/cilium --timeout=300s
+          kubectl -n kube-system rollout status deployment/coredns --timeout=300s
+      - name: Prepare controlled outside-cluster HTTP fixture
+        run: |
+          docker pull busybox:1.37.0
+          kind load docker-image busybox:1.37.0 --name d2k-cilium
+          docker run -d --name d2k-world --network kind busybox:1.37.0 sh -c 'mkdir -p /www; echo d2k-ok >/www/index.html; exec httpd -f -p 8080 -h /www'
+          echo "D2K_TEST_WORLD_IP=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' d2k-world)" >> "$GITHUB_ENV"
+      - name: Positive and negative live connectivity tests
+        env:
+          D2K_LIVE_CILIUM: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export KUBECONFIG="$HOME/.kube/config"
+          go test -tags livek8s ./internal/adapter -run '^TestLiveCiliumNetworkIsolation$' -v -count=1 -timeout 15m
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl get networkpolicy -A -o yaml || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -n 100 || true
+      - name: Remove outside fixture
+        if: always()
+        run: docker rm -f d2k-world || true
