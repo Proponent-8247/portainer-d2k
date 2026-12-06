@@ -15,10 +15,12 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"github.com/portainer/d2k/internal/types"
 )
@@ -163,6 +165,7 @@ type legacyMigrationSnapshot struct {
 	NamespaceUID string
 	NamespaceRV  string
 	Operations   []patchOp
+	World        []networkingv1.NetworkPolicyPeer
 	Sources      []corev1.ConfigMap
 	Deployments  []*appsv1.Deployment
 	Services     []*corev1.Service
@@ -173,14 +176,14 @@ type legacyMigrationSnapshot struct {
 // Services before changing any namespace annotation or workload.
 func (a *KubernetesDockerAdapter) PlanLegacyNetworkIsolation(ctx context.Context) (LegacyNetworkMigrationPlan, error) {
 	defer a.lockIsolation()()
-	snapshot, err := a.planLegacyMigration(ctx)
+	snapshot, err := a.planLegacyMigration(ctx, "")
 	if err != nil {
 		return LegacyNetworkMigrationPlan{}, err
 	}
 	return snapshot.Plan, nil
 }
 
-func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context) (*legacyMigrationSnapshot, error) {
+func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context, ownLeaseID string) (*legacyMigrationSnapshot, error) {
 	if a.isolation == nil {
 		return nil, fmt.Errorf("migration requires isolation configuration")
 	}
@@ -188,7 +191,7 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context) (*leg
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}
-	if err == nil && lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && !isolationLeaseExpired(lease, time.Now()) {
+	if err == nil && lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != "" && !isolationLeaseExpired(lease, time.Now()) && *lease.Spec.HolderIdentity != ownLeaseID {
 		return nil, fmt.Errorf("stop the active isolation controller before migration")
 	}
 	ns, err := a.client.CoreV1().Namespaces().Get(ctx, a.namespace, metav1.GetOptions{})
@@ -200,6 +203,7 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context) (*leg
 	}
 	snapshot := &legacyMigrationSnapshot{
 		NamespaceUID: string(ns.UID), NamespaceRV: ns.ResourceVersion,
+		World: a.isolation.world,
 		Plan: LegacyNetworkMigrationPlan{Namespace: a.namespace, Networks: []string{}, Workloads: []string{}, Services: []string{}},
 	}
 	pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, metav1.ListOptions{})
@@ -376,12 +380,43 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context) (*leg
 // Legacy ConfigMaps and NetworkPolicies are intentionally preserved.
 func (a *KubernetesDockerAdapter) ApplyLegacyNetworkIsolation(ctx context.Context, confirmation string) error {
 	defer a.lockIsolation()()
-	snapshot, err := a.planLegacyMigration(ctx)
+	snapshot, err := a.planLegacyMigration(ctx, "")
 	if err != nil {
 		return err
 	}
 	if confirmation == "" || confirmation != snapshot.Plan.Digest {
 		return fmt.Errorf("migration plan changed or confirmation digest is missing; preview again")
+	}
+	// Reserve the same Lease used by serving controllers. Keep the migration
+	// adapter separate so a read-only preview never activates a reconciler.
+	leaseAdapter := NewWithClient(a.client, a.namespace)
+	leaseAdapter.isolation = &networkIsolationController{leaseID: string(uuid.NewUUID())}
+	if err := leaseAdapter.acquireIsolationLease(ctx); err != nil {
+		return err
+	}
+	leaseAdapter.isolation.active.Store(true)
+	leaseCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		leaseAdapter.runIsolationLease(leaseCtx, cancel)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		leaseAdapter.releaseIsolationLease(cleanup)
+	}()
+	snapshot, err = a.planLegacyMigration(leaseCtx, leaseAdapter.isolation.leaseID)
+	if err != nil {
+		return err
+	}
+	if snapshot.Plan.Digest != confirmation {
+		return fmt.Errorf("migration plan changed while reserving the Lease; preview again")
+	}
+	check := func() error {
+		return leaseAdapter.checkIsolationLease(leaseCtx)
 	}
 	if len(snapshot.Operations) != 0 {
 		ops := append([]patchOp{
@@ -392,17 +427,26 @@ func (a *KubernetesDockerAdapter) ApplyLegacyNetworkIsolation(ctx context.Contex
 		if err != nil {
 			return err
 		}
-		if _, err := a.client.CoreV1().Namespaces().Patch(ctx, a.namespace, k8stypes.JSONPatchType, body, metav1.PatchOptions{}); err != nil {
+		if err := check(); err != nil {
+			return err
+		}
+		if _, err := a.client.CoreV1().Namespaces().Patch(leaseCtx, a.namespace, k8stypes.JSONPatchType, body, metav1.PatchOptions{}); err != nil {
 			return err
 		}
 	}
 	for _, d := range snapshot.Deployments {
-		if _, err := a.client.AppsV1().Deployments(a.namespace).Update(ctx, d, metav1.UpdateOptions{}); err != nil {
+		if err := check(); err != nil {
+			return err
+		}
+		if _, err := a.client.AppsV1().Deployments(a.namespace).Update(leaseCtx, d, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("migration interrupted at workload %q; keep workloads stopped and preview again: %w", d.Name, err)
 		}
 	}
 	for _, svc := range snapshot.Services {
-		if _, err := a.client.CoreV1().Services(a.namespace).Update(ctx, svc, metav1.UpdateOptions{}); err != nil {
+		if err := check(); err != nil {
+			return err
+		}
+		if _, err := a.client.CoreV1().Services(a.namespace).Update(leaseCtx, svc, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("migration interrupted at Service %q; keep workloads stopped and preview again: %w", svc.Name, err)
 		}
 	}

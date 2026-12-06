@@ -62,6 +62,9 @@ func (a *KubernetesDockerAdapter) checkIsolationLease(ctx context.Context) error
 	if a.isolation == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !a.isolation.active.Load() {
 		return fmt.Errorf("network isolation controller is not active")
 	}
@@ -69,12 +72,18 @@ func (a *KubernetesDockerAdapter) checkIsolationLease(ctx context.Context) error
 	defer cancel()
 	l, err := a.client.CoordinationV1().Leases(a.namespace).Get(leaseCtx, isolationLeaseName, metav1.GetOptions{})
 	if err != nil {
-		a.isolation.active.Store(false)
+		// Client cancellation is not evidence that leadership was lost.
+		if ctx.Err() == nil {
+			a.isolation.active.Store(false)
+		}
 		return err
 	}
 	if l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != a.isolation.leaseID || isolationLeaseExpired(l, time.Now()) {
 		a.isolation.active.Store(false)
 		return fmt.Errorf("network isolation leadership lost or expired")
+	}
+	if !a.isolation.active.Load() {
+		return fmt.Errorf("network isolation controller stopped during ownership check")
 	}
 	return nil
 }

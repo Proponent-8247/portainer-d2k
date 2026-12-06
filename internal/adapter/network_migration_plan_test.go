@@ -61,6 +61,16 @@ func TestLegacyMigrationPreviewIsReadOnlyAndConfirmationBound(t *testing.T) {
 	if err != nil || len(ports) != 1 || ports[0].Port.IntVal != 8080 {
 		t.Fatalf("migration lost published target port: %v %v", ports, err)
 	}
+	if err := a.ApplyLegacyNetworkIsolation(ctx, one.Digest); err == nil {
+		t.Fatal("stale confirmed plan replayed")
+	}
+	fresh, err := a.PlanLegacyNetworkIsolation(ctx)
+	if err != nil || len(fresh.Workloads) != 0 || len(fresh.Services) != 0 {
+		t.Fatalf("migration is not idempotent: %+v %v", fresh, err)
+	}
+	if err := a.ApplyLegacyNetworkIsolation(ctx, fresh.Digest); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, cm.Name, metav1.GetOptions{}); err != nil {
 		t.Fatal("legacy rollback data lost")
 	}

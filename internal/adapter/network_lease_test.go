@@ -19,6 +19,14 @@ func TestNetworkIsolationLeaseFencesSecondController(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.StopNetworkIsolation()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := a.CheckNetworkIsolation(cancelled); err == nil {
+		t.Fatal("cancelled request unexpectedly accepted")
+	}
+	if err := a.CheckNetworkIsolation(ctx); err != nil {
+		t.Fatalf("client cancellation stopped controller: %v", err)
+	}
 	b := NewWithClient(client, testNamespace)
 	b.isolation = &networkIsolationController{world: world}
 	if err := b.InitializeNetworkIsolation(ctx); err == nil {
@@ -33,6 +41,9 @@ func TestNetworkIsolationLeaseFencesSecondController(t *testing.T) {
 	l.Spec.HolderIdentity = &successor
 	if _, err := client.CoordinationV1().Leases(testNamespace).Update(ctx, l, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
+	}
+	if err := a.CheckNetworkIsolation(ctx); err == nil {
+		t.Fatal("API guard accepted stale leadership")
 	}
 	if _, _, err := a.CreateNetwork(ctx, CreateNetworkOptions{Name: "must-not-write"}); err == nil {
 		t.Fatal("stale controller accepted catalog mutation")

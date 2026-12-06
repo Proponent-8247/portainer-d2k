@@ -857,6 +857,9 @@ func (a *KubernetesDockerAdapter) SwarmCreateService(ctx context.Context, body i
 			if existing.Annotations[types.AnnotationSwarmServiceID] != "" {
 				deployment.Annotations[types.AnnotationSwarmServiceID] = existing.Annotations[types.AnnotationSwarmServiceID]
 			}
+			if err := a.checkIsolationLease(ctx); err != nil {
+				return nil, err
+			}
 			updated, updateErr := a.client.AppsV1().Deployments(a.namespace).Update(ctx, deployment, metav1.UpdateOptions{})
 			if updateErr != nil {
 				return nil, fmt.Errorf("unable to update existing service %q: %w", name, updateErr)
@@ -1147,6 +1150,9 @@ func (a *KubernetesDockerAdapter) SwarmUpdateService(ctx context.Context, id str
 				return err
 			}
 		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
 		_, err = a.client.AppsV1().Deployments(a.namespace).Update(ctx, target, metav1.UpdateOptions{})
 		if err == nil {
 			return a.reconcileIsolationLocked(ctx)
@@ -1177,8 +1183,11 @@ func (a *KubernetesDockerAdapter) SwarmDeleteService(ctx context.Context, id str
 			if err := a.revokeIsolationMembership(ctx, d, nil); err != nil {
 				return err
 			}
-			// Delete the Deployment.
-			if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID}}); err != nil {
+			// Delete only the observed service revision while leadership is current.
+			if err := a.checkIsolationLease(ctx); err != nil {
+				return err
+			}
+			if err := a.client.AppsV1().Deployments(a.namespace).Delete(ctx, d.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
 				return err
 			}
 			// Delete the DNS and LB Services, which carry this service's label.
