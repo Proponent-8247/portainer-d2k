@@ -958,42 +958,44 @@ func (a *KubernetesDockerAdapter) advancePendingSwarmReplacement(
 		if string(pod.UID) != pending.FailedPodUID {
 			return fmt.Errorf("failed Pod name now belongs to a different UID")
 		}
-		actualID := targetContainerID(*pod, deployment.Name)
-		if actualID == "" {
-			return fmt.Errorf("failed Pod runtime is not currently observable")
-		}
-		if actualID != pending.FailedContainerID {
-			// A kubelet container restart superseded the old failure. Cancel
-			// only this uncommitted intent; never charge or delete the new runtime.
-			_, err := a.mutateSwarmHealthLifecycleState(ctx, deployment, func(current *swarmHealthLifecycleState) (bool, error) {
-				currentSlot := current.Slots[slotKey(slotNumber)]
-				if currentSlot == nil || currentSlot.Pending == nil || currentSlot.Pending.FailedTaskID != pending.FailedTaskID || currentSlot.Pending.DeleteCommittedAt != 0 {
-					return false, nil
-				}
-				currentSlot.Pending = nil
-				currentSlot.CurrentContainerID = actualID
-				return true, nil
-			})
-			return err
-		}
-		if err := a.setPodHealthConditionForRuntime(ctx, *pod, deployment.Name, pending.FailedContainerID, corev1.ConditionFalse, "HealthUnhealthy", "Docker healthcheck is unhealthy"); err != nil {
-			return err
-		}
-		pod, err = a.client.CoreV1().Pods(a.namespace).Get(ctx, pending.FailedPodName, metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if string(pod.UID) != pending.FailedPodUID || targetContainerID(*pod, deployment.Name) != pending.FailedContainerID {
-			return fmt.Errorf("failed Pod runtime changed before deletion")
-		}
-		if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
-			return err
-		}
-		options := metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion},
-		}
-		if err := a.client.CoreV1().Pods(a.namespace).Delete(ctx, pod.Name, options); err != nil && !apierrors.IsNotFound(err) {
-			return err
+		if pod.DeletionTimestamp == nil {
+			actualID := targetContainerID(*pod, deployment.Name)
+			if actualID == "" {
+				return fmt.Errorf("failed Pod runtime is not currently observable")
+			}
+			if actualID != pending.FailedContainerID {
+				// A kubelet container restart superseded the old failure. Cancel
+				// only this uncommitted intent; never charge or delete the new runtime.
+				_, err := a.mutateSwarmHealthLifecycleState(ctx, deployment, func(current *swarmHealthLifecycleState) (bool, error) {
+					currentSlot := current.Slots[slotKey(slotNumber)]
+					if currentSlot == nil || currentSlot.Pending == nil || currentSlot.Pending.FailedTaskID != pending.FailedTaskID || currentSlot.Pending.DeleteCommittedAt != 0 {
+						return false, nil
+					}
+					currentSlot.Pending = nil
+					currentSlot.CurrentContainerID = actualID
+					return true, nil
+				})
+				return err
+			}
+			if err := a.setPodHealthConditionForRuntime(ctx, *pod, deployment.Name, pending.FailedContainerID, corev1.ConditionFalse, "HealthUnhealthy", "Docker healthcheck is unhealthy"); err != nil {
+				return err
+			}
+			pod, err = a.client.CoreV1().Pods(a.namespace).Get(ctx, pending.FailedPodName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if string(pod.UID) != pending.FailedPodUID || targetContainerID(*pod, deployment.Name) != pending.FailedContainerID {
+				return fmt.Errorf("failed Pod runtime changed before deletion")
+			}
+			if err := a.verifySwarmDeployment(ctx, deployment); err != nil {
+				return err
+			}
+			options := metav1.DeleteOptions{
+				Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion},
+			}
+			if err := a.client.CoreV1().Pods(a.namespace).Delete(ctx, pod.Name, options); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
 		}
 	}
 
