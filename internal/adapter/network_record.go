@@ -129,6 +129,9 @@ func (a *KubernetesDockerAdapter) patchNamespace(ctx context.Context, ops func(m
 		if err != nil {
 			return err
 		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
+		}
 		_, err = a.client.CoreV1().Namespaces().Patch(ctx, a.namespace, k8stypes.JSONPatchType, body, metav1.PatchOptions{})
 		// A failed resourceVersion test is a 422 (Invalid) with no details,
 		// as is a patch the API server rejects, such as one that takes the

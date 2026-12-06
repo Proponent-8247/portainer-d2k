@@ -56,6 +56,7 @@ func TestLiveCiliumNetworkIsolation(t *testing.T) {
 	if err := a.InitializeNetworkIsolation(ctx); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(a.StopNetworkIsolation)
 	nodes, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)

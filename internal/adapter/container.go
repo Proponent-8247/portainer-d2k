@@ -318,6 +318,9 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 	// From here the container is created whole or rolled back, even if the
 	// client goes away: a half-created one would hold its name.
 	ctx = context.WithoutCancel(ctx)
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return "", nil, err
+	}
 	created, err := a.client.AppsV1().Deployments(a.namespace).Create(ctx, deployment, metav1.CreateOptions{})
 	if err != nil {
 		if errors.IsAlreadyExists(err) {
@@ -1044,14 +1047,6 @@ func (a *KubernetesDockerAdapter) ownService(ctx context.Context, name, deployme
 		return nil
 	}
 	return svc
-}
-
-// deleteOwnService deletes the named Service, best effort, if it is the
-// container's.
-func (a *KubernetesDockerAdapter) deleteOwnService(ctx context.Context, name, deployment string) {
-	if svc := a.ownService(ctx, name, deployment); svc != nil {
-		_ = a.client.CoreV1().Services(a.namespace).Delete(ctx, name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(svc.UID))})
-	}
 }
 
 // --- name/ID resolution ---
