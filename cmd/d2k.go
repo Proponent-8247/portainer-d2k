@@ -111,6 +111,10 @@ func serve() {
 	}
 	log.Info().Str("context", "Startup").Str("namespace", cfg.Namespace).Msg("Connected to Kubernetes namespace")
 
+	if err := a.ValidateNetworkIsolationMode(ctx); err != nil {
+		log.Fatal().Err(err).Msg("Unable to validate network isolation mode")
+	}
+
 	// A development candidate must never advertise enforced network isolation
 	// before Swarm integration, ownership fencing and live CNI acceptance are
 	// complete. Keep the flat-mode default usable while the port is reviewed.

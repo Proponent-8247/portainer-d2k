@@ -36,3 +36,10 @@ restore old policies/configuration and verify selectors and network records
 before restoring the old replica counts. Do not blindly apply stale manifests.
 
 This is a candidate migration tool, not a production cutover automation.
+
+A namespace-level `d2k.portainer.io/network-isolation-mode: v2` marker is
+persisted before installing isolation policies or applying migration metadata.
+Flat-mode startup refuses this marker, remaining isolation workload identities
+or legacy isolation ConfigMaps. Do not remove the marker to bypass the guard.
+Offline retirement must first restore compatible metadata and explicitly retire
+old policies and legacy state using a reviewed backup and current resource versions.

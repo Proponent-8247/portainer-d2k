@@ -45,6 +45,12 @@ func (a *KubernetesDockerAdapter) networkRecords(ctx context.Context) ([]network
 func parseNetworkRecords(annotations map[string]string) ([]networkRecord, error) {
 	var records []networkRecord
 	for key, value := range annotations {
+		if key == isolationModeAnnotation {
+			if value != isolationModeValue {
+				return nil, fmt.Errorf("unsupported persisted network isolation mode %q", value)
+			}
+			continue
+		}
 		if !strings.HasPrefix(key, types.AnnotationNetworkPrefix) {
 			continue
 		}

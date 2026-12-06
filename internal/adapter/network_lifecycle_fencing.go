@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -124,4 +125,23 @@ func (a *KubernetesDockerAdapter) CheckNetworkIsolation(ctx context.Context) err
 		return errdefs.Unavailable(fmt.Errorf("network isolation unavailable: %w", err))
 	}
 	return nil
+}
+
+// A direct Pod is built from a particular template, not just a workload
+// name. Re-check the template after the local start serialization boundary.
+func (a *KubernetesDockerAdapter) verifyIsolationPodTemplate(ctx context.Context, expected *appsv1.Deployment) error {
+	if a.isolation == nil {
+		return nil
+	}
+	if err := a.verifyIsolationMutation(ctx); err != nil {
+		return err
+	}
+	current, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, expected.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if current.UID != expected.UID || current.Generation != expected.Generation || !reflect.DeepEqual(current.Spec.Template, expected.Spec.Template) {
+		return errdefs.Conflict(fmt.Errorf("workload template changed before direct Pod start"))
+	}
+	return a.checkIsolationLease(ctx)
 }
