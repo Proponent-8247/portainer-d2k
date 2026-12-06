@@ -33,13 +33,14 @@ const (
 	annotationClientPending = types.LabelPrefix + "/client-pending"
 	annotationTLSGeneration = types.LabelPrefix + "/tls-generation"
 	annotationTLSTargetUID  = types.LabelPrefix + "/tls-target-uid"
+	annotationTLSRetired    = types.LabelPrefix + "/tls-retired"
 )
 
 func tlsGeneration(ca []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(ca))
 }
 
-// EnsureTLS uses a single immutable bootstrap Secret as the durable source
+// EnsureTLS uses a single CAS-protected bootstrap Secret as the durable source
 // of a generated certificate pair. All competing starts use the same pair.
 // No CA private key is stored. A pending server is never returned to serve.
 func (a *KubernetesDockerAdapter) EnsureTLS(ctx context.Context, sans []string) (TLSMaterial, bool, error) {
@@ -53,7 +54,7 @@ func (a *KubernetesDockerAdapter) EnsureTLS(ctx context.Context, sans []string) 
 		}
 		if server != nil && (server.Annotations[annotationGeneratedTLS] != "true" || server.Annotations[annotationClientPending] != "true") {
 			if server.Annotations[annotationGeneratedTLS] == "true" {
-				if err := removeTLSBootstrap(ctx, secrets, server); err != nil {
+				if err := retireTLSBootstrap(ctx, secrets, server); err != nil {
 					return TLSMaterial{}, false, err
 				}
 			}
@@ -78,14 +79,22 @@ func (a *KubernetesDockerAdapter) EnsureTLS(ctx context.Context, sans []string) 
 			if err != nil {
 				return TLSMaterial{}, false, err
 			}
-			if err := removeTLSBootstrap(ctx, secrets, stored); err != nil {
+			if err := retireTLSBootstrap(ctx, secrets, stored); err != nil {
 				return TLSMaterial{}, false, err
 			}
 			return tlsMaterial(stored), true, nil
 		}
 		if client != nil {
-			// Never overwrite a foreign or mismatched client Secret. The
-			// documented operator rotation removes both original Secrets.
+			// A concurrent writer can publish the client after our server
+			// read. Retry a changed server observation, not a mismatched pair.
+			current, readErr := secrets.Get(ctx, TLSSecretName, metav1GetOptions())
+			if readErr == nil && (server == nil || current.UID != server.UID || current.ResourceVersion != server.ResourceVersion || current.Annotations[annotationClientPending] != server.Annotations[annotationClientPending]) {
+				continue
+			}
+			if readErr != nil && !errors.IsNotFound(readErr) {
+				return TLSMaterial{}, false, readErr
+			}
+			// Never overwrite a foreign or mismatched client Secret.
 			return TLSMaterial{}, false, fmt.Errorf("existing %s does not match the pending server; review both Secrets before recovery", ClientTLSSecretName)
 		}
 
@@ -171,6 +180,19 @@ func (a *KubernetesDockerAdapter) RecoverMountedTLS(ctx context.Context, sans []
 func (a *KubernetesDockerAdapter) tlsBootstrap(ctx context.Context, secrets v1.SecretInterface, server *corev1.Secret, sans []string) (*corev1.Secret, error) {
 	stage, err := secrets.Get(ctx, tlsBootstrapName, metav1GetOptions())
 	if err == nil {
+		if stage.Annotations[annotationGeneratedTLS] == "true" && stage.Annotations[annotationTLSRetired] == "true" {
+			// Keep the scrubbed reservation until an explicit, quiesced
+			// rotation. A stale initializer must not recreate staging keys
+			// after the successful initializer has finished.
+			current, readErr := secrets.Get(ctx, TLSSecretName, metav1GetOptions())
+			if readErr == nil && (server == nil || current.UID != server.UID || current.ResourceVersion != server.ResourceVersion || current.Annotations[annotationClientPending] != server.Annotations[annotationClientPending]) {
+				return nil, errors.NewConflict(corev1.Resource("secrets"), tlsBootstrapName, fmt.Errorf("server changed during bootstrap"))
+			}
+			if readErr != nil && !errors.IsNotFound(readErr) {
+				return nil, readErr
+			}
+			return nil, fmt.Errorf("TLS bootstrap was retired; stop all d2k instances and review the server, client and bootstrap Secrets before rotation")
+		}
 		if stage.Annotations[annotationGeneratedTLS] != "true" || stage.Annotations[annotationTLSGeneration] != tlsGeneration(stage.Data["ca.crt"]) {
 			return nil, fmt.Errorf("foreign or invalid TLS bootstrap Secret")
 		}
@@ -209,7 +231,6 @@ func (a *KubernetesDockerAdapter) tlsBootstrap(ctx context.Context, secrets v1.S
 		"server.crt": files["server/tls.crt"], "server.key": files["server/tls.key"], "ca.crt": files["server/ca.crt"],
 		"client.crt": files["client/cert.pem"], "client.key": files["client/key.pem"],
 	})
-	stage.Immutable = ptr(true)
 	stage.Annotations = map[string]string{annotationGeneratedTLS: "true", annotationTLSGeneration: tlsGeneration(stage.Data["ca.crt"])}
 	if server != nil {
 		stage.Annotations[annotationTLSTargetUID] = string(server.UID)
@@ -241,24 +262,35 @@ func tlsClientMatches(server, client *corev1.Secret) bool {
 	return validTLSClient(server.Data["ca.crt"], client.Data["cert.pem"], client.Data["key.pem"])
 }
 
-func removeTLSBootstrap(ctx context.Context, secrets v1.SecretInterface, server *corev1.Secret) error {
-	stage, err := secrets.Get(ctx, tlsBootstrapName, metav1GetOptions())
-	if errors.IsNotFound(err) {
-		return nil
+func retireTLSBootstrap(ctx context.Context, secrets v1.SecretInterface, server *corev1.Secret) error {
+	for attempt := 0; attempt < 12; attempt++ {
+		stage, err := secrets.Get(ctx, tlsBootstrapName, metav1GetOptions())
+		if errors.IsNotFound(err) {
+			return nil // existing installations without a reservation
+		}
+		if err != nil {
+			return err
+		}
+		if stage.Annotations[annotationGeneratedTLS] != "true" || stage.Annotations[annotationTLSGeneration] != tlsGeneration(server.Data["ca.crt"]) {
+			return nil // foreign or unrelated generation
+		}
+		if stage.Annotations[annotationTLSRetired] == "true" && len(stage.Data) == 0 {
+			return nil
+		}
+		if !bytes.Equal(stage.Data["ca.crt"], server.Data["ca.crt"]) {
+			return fmt.Errorf("TLS bootstrap does not match the committed server")
+		}
+		next := stage.DeepCopy()
+		next.Data = nil
+		next.Annotations[annotationTLSRetired] = "true"
+		next.Annotations[annotationTLSTargetUID] = string(server.UID)
+		if _, err := secrets.Update(ctx, next, metav1.UpdateOptions{}); errors.IsConflict(err) {
+			continue
+		} else {
+			return err
+		}
 	}
-	if err != nil {
-		return err
-	}
-	// Never delete a foreign or newer bootstrap. Only the committed
-	// generation's staging material is eligible for UID/RV-fenced cleanup.
-	if stage.Annotations[annotationGeneratedTLS] != "true" || stage.Annotations[annotationTLSGeneration] != tlsGeneration(server.Data["ca.crt"]) || !bytes.Equal(stage.Data["ca.crt"], server.Data["ca.crt"]) {
-		return nil
-	}
-	err = secrets.Delete(ctx, stage.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &stage.UID, ResourceVersion: &stage.ResourceVersion}})
-	if errors.IsNotFound(err) {
-		return nil
-	}
-	return err
+	return fmt.Errorf("TLS bootstrap retirement did not converge")
 }
 
 func tlsSecret(name string, data map[string][]byte) *corev1.Secret {

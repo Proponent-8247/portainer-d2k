@@ -187,8 +187,14 @@ func TestRecoverMountedPendingTLSUsesSameGeneration(t *testing.T) {
 	if err != nil || !recovered || !bytes.Equal(material.CA, before.Data["ca.crt"]) {
 		t.Fatalf("mounted recovery changed the CA or failed: recovered=%t err=%v", recovered, err)
 	}
-	if _, err := client.CoreV1().Secrets(testNamespace).Get(ctx, tlsBootstrapName, metav1.GetOptions{}); err == nil {
-		t.Fatal("staging private material remained after successful recovery")
+	stage, err := client.CoreV1().Secrets(testNamespace).Get(ctx, tlsBootstrapName, metav1.GetOptions{})
+	if err != nil || len(stage.Data) != 0 || stage.Annotations[annotationTLSRetired] != "true" {
+		t.Fatalf("bootstrap reservation not scrubbed: %v", err)
+	}
+	// A stale initializer which observed no server must retry, not create
+	// a different set of keys after the original generation committed.
+	if _, err := a.tlsBootstrap(ctx, client.CoreV1().Secrets(testNamespace), nil, nil); err == nil {
+		t.Fatal("stale initializer reopened the retired bootstrap")
 	}
 }
 
@@ -220,6 +226,10 @@ func TestConcurrentEnsureTLSConvergesToOneCA(t *testing.T) {
 	cert, err := client.CoreV1().Secrets(testNamespace).Get(ctx, ClientTLSSecretName, metav1.GetOptions{})
 	if err != nil || server.Annotations[annotationClientPending] != "" || !tlsClientMatches(server, cert) {
 		t.Fatalf("committed server and client differ: %v", err)
+	}
+	stage, err := client.CoreV1().Secrets(testNamespace).Get(ctx, tlsBootstrapName, metav1.GetOptions{})
+	if err != nil || len(stage.Data) != 0 || stage.Annotations[annotationTLSRetired] != "true" {
+		t.Fatalf("concurrent bootstrap retained private staging data: %v", err)
 	}
 	if _, created, err := a.EnsureTLS(ctx, nil); err != nil || created {
 		t.Fatalf("committed TLS pair was not idempotent: %t %v", created, err)
