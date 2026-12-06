@@ -54,7 +54,7 @@ func runPodName(d *appsv1.Deployment) string {
 // startPod runs a new pod for the container, replacing any previous one.
 func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deployment) error {
 	pods := a.client.CoreV1().Pods(a.namespace)
-	previous, err := pods.List(ctx, podsOf(d.Name))
+	previous, err := a.lifecyclePods(ctx, d)
 	if err != nil {
 		return fmt.Errorf("unable to list the pods of %q: %w", d.Name, err)
 	}
@@ -82,6 +82,9 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 		},
 		Spec: tmpl.Spec,
 	}
+	if err := a.verifyIsolationMutation(ctx); err != nil {
+		return err
+	}
 	_, err = pods.Create(ctx, pod, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		// Another start of the same version of the container created it:
@@ -91,6 +94,9 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 			return nil
 		}
 		pod.Name = truncate(d.Name, 57) + "-" + rand.String(5)
+		if err := a.verifyIsolationMutation(ctx); err != nil {
+			return err
+		}
 		_, err = pods.Create(ctx, pod, metav1.CreateOptions{})
 	}
 	if err != nil {
@@ -104,7 +110,10 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 		return err
 	}
 	for _, p := range previous.Items {
-		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if err := a.verifyIsolationMutation(ctx); err != nil {
+			return err
+		}
+		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("unable to delete the previous pod of %q: %w", d.Name, err)
 		}
 	}
@@ -116,7 +125,7 @@ func (a *KubernetesDockerAdapter) startPod(ctx context.Context, d *appsv1.Deploy
 // its logs.
 func (a *KubernetesDockerAdapter) stopPod(ctx context.Context, d *appsv1.Deployment, timeout *int) error {
 	pods := a.client.CoreV1().Pods(a.namespace)
-	list, err := pods.List(ctx, podsOf(d.Name))
+	list, err := a.lifecyclePods(ctx, d)
 	if err != nil {
 		return fmt.Errorf("unable to list the pods of %q: %w", d.Name, err)
 	}
@@ -140,7 +149,10 @@ func (a *KubernetesDockerAdapter) stopPod(ctx context.Context, d *appsv1.Deploym
 		if tail, ok := a.logTail(ctx, p.Name); ok {
 			log = mergeLogTail(log, tail)
 		}
-		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace}); err != nil && !apierrors.IsNotFound(err) {
+		if err := a.verifyIsolationMutation(ctx); err != nil {
+			return err
+		}
+		if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("unable to stop the pod of %q: %w", d.Name, err)
 		}
 		if code, ok := a.waitForPodGone(ctx, p.Name, time.Duration(grace+30)*time.Second, &log); ok {
@@ -389,6 +401,10 @@ func podEnded(p corev1.Pod) bool {
 func (a *KubernetesDockerAdapter) annotate(ctx context.Context, name string, updates map[string]*string) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, name, metav1GetOptions())
+		if err != nil {
+			return err
+		}
+		ctx, err = a.pinIsolationMutation(ctx, d, dockerName(*d))
 		if err != nil {
 			return err
 		}

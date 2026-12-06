@@ -141,6 +141,7 @@ func (a *KubernetesDockerAdapter) MigrateSecurityTranslation(ctx context.Context
 // the stop just scaled down.
 func (a *KubernetesDockerAdapter) upgradeContainerSecurity(ctx context.Context, d *appsv1.Deployment) error {
 	deployments := a.client.AppsV1().Deployments(a.namespace)
+	originalUID := d.UID
 	changed, stale := false, false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if stale {
@@ -148,11 +149,17 @@ func (a *KubernetesDockerAdapter) upgradeContainerSecurity(ctx context.Context, 
 			if err != nil {
 				return err
 			}
+			if latest.UID != originalUID {
+				return fmt.Errorf("workload identity changed during security update")
+			}
 			*d = *latest
 		}
 		stale = true
 		if changed = upgradeSecurityTranslation(&d.Spec.Template.Spec); !changed {
 			return nil
+		}
+		if err := a.checkIsolationLease(ctx); err != nil {
+			return err
 		}
 		updated, err := deployments.Update(ctx, d, metav1.UpdateOptions{})
 		if err != nil {

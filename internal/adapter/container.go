@@ -486,6 +486,10 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 	if getErr != nil {
 		return getErr
 	}
+	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	if err != nil {
+		return err
+	}
 	if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
 		return errdefs.Conflict(fmt.Errorf("cannot stop a container that is managed by swarm: use docker service scale instead"))
 	}
@@ -494,7 +498,7 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 	}
 	if getErr == nil && (d.Spec.Replicas == nil || *d.Spec.Replicas == 0) {
 		// Stopped, and no pod left to wait for: as Docker, change nothing.
-		if list, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(resolved)); err == nil && len(list.Items) == 0 {
+		if list, err := a.lifecyclePods(ctx, d); err == nil && len(list.Items) == 0 {
 			return errdefs.NotModified(fmt.Errorf("container %q is not running", name))
 		}
 	}
@@ -512,9 +516,12 @@ func (a *KubernetesDockerAdapter) StopContainer(ctx context.Context, name string
 		// shorter one, given on a delete of its own, takes over.
 		grace = stopGracePeriod(*timeout)
 		pods := a.client.CoreV1().Pods(a.namespace)
-		if list, err := pods.List(ctx, podsOf(resolved)); err == nil {
+		if list, err := a.lifecyclePods(ctx, d); err == nil {
 			for _, p := range list.Items {
-				if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace}); err != nil && !errors.IsNotFound(err) {
+				if err := a.verifyIsolationMutation(ctx); err != nil {
+					return err
+				}
+				if err := pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}}); err != nil && !errors.IsNotFound(err) {
 					return fmt.Errorf("unable to stop the pod of %q: %w", resolved, err)
 				}
 			}
@@ -557,8 +564,12 @@ func (a *KubernetesDockerAdapter) StartContainer(ctx context.Context, name strin
 	if err := validateStoredDockerHealth(d); err != nil {
 		return err
 	}
+	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	if err != nil {
+		return err
+	}
 	// As Docker, change nothing for a container that runs (or restarts).
-	if pods, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(resolved)); err == nil &&
+	if pods, err := a.lifecyclePods(ctx, d); err == nil &&
 		(runsAsPod(*d) || d.Spec.Replicas != nil && *d.Spec.Replicas > 0) && containerState(*d, pods.Items, time.Now()).Running {
 		return errdefs.NotModified(fmt.Errorf("container %q is already running", name))
 	}
@@ -622,10 +633,20 @@ func (a *KubernetesDockerAdapter) leaveStopped(ctx context.Context, name string)
 func (a *KubernetesDockerAdapter) stopFailedRun(ctx context.Context, name string) {
 	ctx = context.WithoutCancel(ctx)
 	pods := a.client.CoreV1().Pods(a.namespace)
-	if list, err := pods.List(ctx, podsOf(name)); err == nil {
+	if err := a.verifyIsolationMutation(ctx); err != nil {
+		return
+	}
+	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return
+	}
+	if list, err := a.lifecyclePods(ctx, d); err == nil {
 		grace := int64(0)
 		for _, p := range list.Items {
-			_ = pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace})
+			if err := a.verifyIsolationMutation(ctx); err != nil {
+				return
+			}
+			_ = pods.Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &grace, Preconditions: &metav1.Preconditions{UID: &p.UID}})
 		}
 	}
 	if err := a.annotate(ctx, name, map[string]*string{types.AnnotationStartedAt: nil}); err != nil && !errors.IsNotFound(err) {
@@ -652,6 +673,16 @@ func (a *KubernetesDockerAdapter) RestartContainer(ctx context.Context, name str
 	resolved, err := a.resolveDeploymentName(ctx, name)
 	if err != nil {
 		return err
+	}
+	if a.isolation != nil {
+		d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		ctx, err = a.pinIsolationMutation(ctx, d, name)
+		if err != nil {
+			return err
+		}
 	}
 	// Recorded on the container, not in d2k: another d2k, as in a rollout,
 	// sees it, and finishes the restart if this one stops before the start.
@@ -688,6 +719,10 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	if getErr != nil {
 		return fmt.Errorf("unable to resolve container identity: %w", getErr)
 	}
+	ctx, err = a.pinIsolationMutation(ctx, d, name)
+	if err != nil {
+		return err
+	}
 	if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
 		return errdefs.Forbidden(fmt.Errorf("container is not managed by d2k"))
 	}
@@ -707,6 +742,9 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 		a.killRunOncePods(steps, resolved)
 	}
 
+	if err := a.verifyIsolationMutation(steps); err != nil {
+		return err
+	}
 	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
 		return fmt.Errorf("unable to delete deployment %q: %w", resolved, err)
 	}
@@ -1102,6 +1140,10 @@ func (a *KubernetesDockerAdapter) scaleDeployment(ctx context.Context, name stri
 			return fmt.Errorf("unable to get deployment %q: %w", resolved, err)
 		}
 
+		ctx, err = a.pinIsolationMutation(ctx, d, name)
+		if err != nil {
+			return err
+		}
 		d.Spec.Replicas = &replicas
 		if d.Annotations == nil {
 			d.Annotations = map[string]string{}

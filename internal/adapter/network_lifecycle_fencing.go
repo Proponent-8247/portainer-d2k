@@ -1,0 +1,127 @@
+package adapter
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+
+	"github.com/portainer/d2k/internal/errdefs"
+	"github.com/portainer/d2k/internal/types"
+)
+
+// The fence follows a lifecycle operation, including its deferred cleanup
+// and restart recovery. A retry must not silently bind to a new Deployment.
+type isolationMutationKey struct{}
+
+type isolationMutationIdentity struct {
+	name  string
+	uid   k8stypes.UID
+	token string
+}
+
+func (a *KubernetesDockerAdapter) pinIsolationMutation(ctx context.Context, d *appsv1.Deployment, ref string) (context.Context, error) {
+	if a.isolation == nil {
+		return ctx, nil
+	}
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return ctx, err
+	}
+	if d.UID == "" || d.Labels[types.LabelManagedBy] != types.LabelManagedByValue || d.Labels[isolationMemberLabel] == "" || d.Labels[isolationMemberLabel] != d.Spec.Template.Labels[isolationMemberLabel] || d.DeletionTimestamp != nil {
+		return ctx, errdefs.Conflict(fmt.Errorf("workload %q has no valid isolation identity", d.Name))
+	}
+	if old, ok := ctx.Value(isolationMutationKey{}).(isolationMutationIdentity); ok {
+		if old.name != d.Name || old.uid != d.UID || old.token != d.Labels[isolationMemberLabel] {
+			return ctx, errdefs.Conflict(fmt.Errorf("workload identity changed during lifecycle operation"))
+		}
+		return ctx, nil
+	}
+	ref = strings.TrimPrefix(ref, "/")
+	if ref == "" || (dockerName(*d) != ref && !strings.HasPrefix(containerID(d.UID), ref)) {
+		return ctx, errdefs.Conflict(fmt.Errorf("workload reference changed during resolution"))
+	}
+	return context.WithValue(ctx, isolationMutationKey{}, isolationMutationIdentity{name: d.Name, uid: d.UID, token: d.Labels[isolationMemberLabel]}), nil
+}
+
+// Re-read the pinned workload before starting or deleting a Pod. Deployment
+// Update itself carries resourceVersion; Pod DELETE has its own preconditions.
+// There is still no atomic cross-object transaction in Kubernetes.
+func (a *KubernetesDockerAdapter) verifyIsolationMutation(ctx context.Context) error {
+	if a.isolation == nil {
+		return nil
+	}
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return err
+	}
+	fence, ok := ctx.Value(isolationMutationKey{}).(isolationMutationIdentity)
+	if !ok {
+		return errdefs.Conflict(fmt.Errorf("lifecycle operation has no pinned workload"))
+	}
+	d, err := a.client.AppsV1().Deployments(a.namespace).Get(ctx, fence.name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	_, err = a.pinIsolationMutation(ctx, d, "")
+	return err
+}
+
+func (a *KubernetesDockerAdapter) isolatedPodOwnedBy(ctx context.Context, d *appsv1.Deployment, p corev1.Pod) (bool, error) {
+	if a.isolation == nil {
+		return true, nil
+	}
+	if p.Labels[types.LabelManagedBy] != types.LabelManagedByValue || p.Labels[isolationMemberLabel] != d.Labels[isolationMemberLabel] {
+		return false, nil
+	}
+	owner := metav1.GetControllerOf(&p)
+	if owner == nil || owner.APIVersion != "apps/v1" {
+		return false, nil
+	}
+	if owner.Kind == "Deployment" {
+		return owner.Name == d.Name && owner.UID == d.UID, nil
+	}
+	if owner.Kind != "ReplicaSet" {
+		return false, nil
+	}
+	rs, err := a.client.AppsV1().ReplicaSets(a.namespace).Get(ctx, owner.Name, metav1.GetOptions{})
+	if err != nil {
+		return false, err
+	}
+	if rs.UID != owner.UID {
+		return false, nil
+	}
+	parent := metav1.GetControllerOf(rs)
+	return parent != nil && parent.APIVersion == "apps/v1" && parent.Kind == "Deployment" && parent.Name == d.Name && parent.UID == d.UID, nil
+}
+
+func (a *KubernetesDockerAdapter) lifecyclePods(ctx context.Context, d *appsv1.Deployment) (*corev1.PodList, error) {
+	list, err := a.client.CoreV1().Pods(a.namespace).List(ctx, podsOf(d.Name))
+	if err != nil || a.isolation == nil {
+		return list, err
+	}
+	result := list.DeepCopy()
+	result.Items = nil
+	for _, p := range list.Items {
+		owned, err := a.isolatedPodOwnedBy(ctx, d, p)
+		if err != nil {
+			return nil, err
+		}
+		if owned {
+			result.Items = append(result.Items, p)
+		}
+	}
+	return result, nil
+}
+
+// CheckNetworkIsolation is used at the Docker API boundary. Flat mode
+// remains unchanged. An inactive isolation controller never answers a
+// request as though its guarantees were still established.
+func (a *KubernetesDockerAdapter) CheckNetworkIsolation(ctx context.Context) error {
+	if err := a.checkIsolationLease(ctx); err != nil {
+		return errdefs.Unavailable(fmt.Errorf("network isolation unavailable: %w", err))
+	}
+	return nil
+}
