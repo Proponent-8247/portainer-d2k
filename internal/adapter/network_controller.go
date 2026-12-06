@@ -51,13 +51,17 @@ func (a *KubernetesDockerAdapter) prepareIsolationDeployment(ctx context.Context
 	if err != nil {
 		return err
 	}
+	return prepareIsolationDeploymentWithCatalog(d, catalog, a.namespace, refs, swarm, ports)
+}
+
+func prepareIsolationDeploymentWithCatalog(d *appsv1.Deployment, catalog map[string]networkRecord, namespace string, refs []string, swarm bool, ports []isolationPort) error {
 	if refs == nil {
 		refs = []string{"bridge"}
 		if swarm {
-			refs = []string{a.namespace}
+			refs = []string{namespace}
 		}
 	}
-	names, err := resolveIsolationNetworks(catalog, a.namespace, refs, swarm)
+	names, err := resolveIsolationNetworks(catalog, namespace, refs, swarm)
 	if err != nil {
 		return errdefs.InvalidParameter(err)
 	}

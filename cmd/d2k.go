@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,6 +29,8 @@ const usage = `usage:
   d2k pki init --san NAME[,NAME] [--out DIR]
                                    create a CA, a server certificate valid for each NAME (DNS name
                                    or IP address clients use to reach d2k) and a client certificate
+  d2k network migrate [--apply --confirm DIGEST]
+                                   preview or apply stopped-workload network metadata migration
   d2k sleep SECONDS                sleep for SECONDS; the image has no shell or coreutils, so this
                                    is what the preStop hook in deploy/kubernetes.yaml runs`
 
@@ -35,6 +38,10 @@ func main() {
 	if len(os.Args) > 1 {
 		if len(os.Args) > 2 && os.Args[1] == "pki" && os.Args[2] == "init" {
 			pkiInit(os.Args[3:])
+			return
+		}
+		if len(os.Args) > 2 && os.Args[1] == "network" && os.Args[2] == "migrate" {
+			networkMigrate(os.Args[3:])
 			return
 		}
 		if len(os.Args) > 2 && os.Args[1] == "sleep" {
@@ -155,4 +162,43 @@ func serve() {
 		log.Fatal().Str("context", "Startup").Err(err).Msg("Server error")
 	}
 	log.Info().Str("context", "Startup").Msg("Stopped")
+}
+
+func networkMigrate(args []string) {
+	fs := flag.NewFlagSet("network migrate", flag.ExitOnError)
+	apply := fs.Bool("apply", false, "apply the reviewed stopped-workload migration")
+	confirm := fs.String("confirm", "", "exact digest from a read-only preview")
+	_ = fs.Parse(args)
+	if fs.NArg() != 0 || (*apply && *confirm == "") || (!*apply && *confirm != "") {
+		exitUsage()
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	var cfg config.Config
+	if err := envconfig.Process(ctx, &cfg); err != nil {
+		log.Fatal().Err(err).Msg("Unable to parse configuration")
+	}
+	if !cfg.NetworkIsolation {
+		log.Fatal().Msg("Set explicit isolation configuration before preview or migration")
+	}
+	a, err := adapter.NewKubernetesDockerAdapter(&adapter.Options{Config: &cfg})
+	if err != nil {
+		log.Fatal().Err(err).Msg("Unable to create adapter")
+	}
+	if *apply {
+		if err := a.ApplyLegacyNetworkIsolation(ctx, *confirm); err != nil {
+			log.Fatal().Err(err).Msg("Migration did not complete; keep workloads stopped")
+		}
+		fmt.Println("Metadata migration completed. Keep workloads stopped until policy cutover is qualified.")
+		return
+	}
+	plan, err := a.PlanLegacyNetworkIsolation(ctx)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Migration preflight failed")
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(plan); err != nil {
+		log.Fatal().Err(err).Msg("Unable to write migration plan")
+	}
 }
