@@ -251,16 +251,7 @@ func (a *KubernetesDockerAdapter) reconcileHealthMonitors(ctx context.Context) e
 		// Invalid service metadata is not a disabled healthcheck. Withdraw
 		// existing gates and cancel workers instead of silently leaving True.
 		if swarmHealthGateEnabled(deployment.Spec.Template.Spec) {
-			hc, configErr := readDockerHealthConfig(&deployment)
-			if configErr == nil && !healthcheckEnabled(hc) {
-				configErr = fmt.Errorf("health-gated service has no executable healthcheck")
-			}
-			if configErr == nil && deployment.Annotations[types.AnnotationHealthcheck] != deployment.Spec.Template.Annotations[types.AnnotationHealthcheck] {
-				configErr = fmt.Errorf("service and Pod-template health configuration differ")
-			}
-			if configErr == nil {
-				_, configErr = decodeSwarmHealthRestartPolicyStrict(deployment.Annotations[types.AnnotationSwarmRestartPolicy])
-			}
+			configErr := validateGatedDeploymentHealth(deployment)
 			if configErr != nil {
 				a.withdrawSwarmHealthGates(ctx, pods.Items, "HealthMetadataInvalid", configErr.Error())
 				if firstErr == nil {
@@ -953,8 +944,7 @@ func (a *KubernetesDockerAdapter) ValidateSwarmHealthMode(ctx context.Context) e
 			if !a.swarmHealthController {
 				return fmt.Errorf("service %q uses precise Swarm health; migrate it before disabling the controller", d.Name)
 			}
-			h, err := readDockerHealthConfig(&d)
-			if err != nil || !healthcheckEnabled(h) || d.Annotations[types.AnnotationHealthcheck] != d.Spec.Template.Annotations[types.AnnotationHealthcheck] {
+			if err := validateGatedDeploymentHealth(d); err != nil {
 				return fmt.Errorf("service %q has missing or invalid revision-local health metadata; migrate it before activation", d.Name)
 			}
 		}
@@ -966,9 +956,30 @@ func (a *KubernetesDockerAdapter) ValidateSwarmHealthMode(ctx context.Context) e
 		}
 		for _, pod := range pods.Items {
 			if pod.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue && swarmHealthGateEnabled(pod.Spec) && pod.DeletionTimestamp == nil {
-				return fmt.Errorf("Pod %q still has a precise Swarm health readiness gate", pod.Name)
+				return fmt.Errorf("pod %q still has a precise Swarm health readiness gate", pod.Name)
 			}
 		}
 	}
 	return nil
+}
+
+// validateGatedDeploymentHealth requires both revision-local snapshots and
+// authoritative metadata to agree before either monitor or lifecycle acts.
+func validateGatedDeploymentHealth(d appsv1.Deployment) error {
+	hc, err := readDockerHealthConfig(&d)
+	if err != nil {
+		return err
+	}
+	if !healthcheckEnabled(hc) {
+		return fmt.Errorf("health-gated service has no executable healthcheck")
+	}
+	if d.Annotations[types.AnnotationHealthcheck] != d.Spec.Template.Annotations[types.AnnotationHealthcheck] {
+		return fmt.Errorf("service and Pod-template health configuration differ")
+	}
+	raw := d.Annotations[types.AnnotationSwarmRestartPolicy]
+	if raw == "" || raw != d.Spec.Template.Annotations[types.AnnotationSwarmRestartPolicy] {
+		return fmt.Errorf("service and Pod-template restart policy differ or are missing")
+	}
+	_, err = decodeSwarmHealthRestartPolicyStrict(raw)
+	return err
 }

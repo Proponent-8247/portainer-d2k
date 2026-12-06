@@ -35,7 +35,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           export KUBECONFIG="$HOME/.kube/config"
-          go test -tags livek8s ./internal/adapter -run '^TestLive(DeploymentSurgeSlotConvergesAfterRollingUpdate|ConcurrentReplacementSlotsRemainUnique|TwoReplicaRollingUpdatePreservesSwarmTasks|NativeServiceEndpointHealthGating|CrashAfterPodDeleteBeforeIntentCommitRecoversSlot|LeaseHandoffPreservesSuccessor)$' -v -count=1 -timeout 15m
+          go test -tags livek8s ./internal/adapter -run '^TestLive(DeploymentSurgeSlotConvergesAfterRollingUpdate|ConcurrentReplacementSlotsRemainUnique|TwoReplicaRollingUpdatePreservesSwarmTasks|NativeServiceEndpointHealthGating|CrashAfterPodDeleteBeforeIntentCommitRecoversSlot|LeaseHandoffPreservesSuccessor|ManagerExecHealthGateAndInvalidMetadata)$' -v -count=1 -timeout 15m
       - name: Diagnostics
         if: failure()
         run: |
