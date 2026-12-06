@@ -307,20 +307,20 @@ func (a *KubernetesDockerAdapter) planLegacyMigration(ctx context.Context) (*leg
 				continue
 			}
 			if service.Labels[types.LabelManagedBy] != types.LabelManagedByValue || labelOwner != d.Name || service.Spec.Selector["app"] != d.Name || service.UID == "" || service.ResourceVersion == "" {
-				return nil, fmt.Errorf("Service %q has ambiguous workload ownership", service.Name)
+				return nil, fmt.Errorf("service %q has ambiguous workload ownership", service.Name)
 			}
 			if service.Spec.Type == corev1.ServiceTypeExternalName || len(service.Spec.ExternalIPs) != 0 {
-				return nil, fmt.Errorf("Service %q has unsupported external routing; review it manually", service.Name)
+				return nil, fmt.Errorf("service %q has unsupported external routing; review it manually", service.Name)
 			}
 			for _, owner := range service.OwnerReferences {
 				if owner.APIVersion != "apps/v1" || owner.Kind != "Deployment" || owner.Name != d.Name || owner.UID != d.UID {
-					return nil, fmt.Errorf("Service %q has a foreign owner", service.Name)
+					return nil, fmt.Errorf("service %q has a foreign owner", service.Name)
 				}
 			}
 			if service.Spec.Type == corev1.ServiceTypeLoadBalancer || service.Spec.Type == corev1.ServiceTypeNodePort {
 				for _, p := range service.Spec.Ports {
 					if p.TargetPort.Type != intstr.Int {
-						return nil, fmt.Errorf("Service %q uses a named targetPort; review it manually", service.Name)
+						return nil, fmt.Errorf("service %q uses a named targetPort; review it manually", service.Name)
 					}
 					target := p.TargetPort.IntVal
 					if target == 0 {
