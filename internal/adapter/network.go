@@ -86,7 +86,7 @@ type CreateNetworkOptions struct {
 func (a *KubernetesDockerAdapter) CreateNetwork(ctx context.Context, opts CreateNetworkOptions) (*NetworkSummary, []string, error) {
 	defer a.lockIsolation()()
 	if a.isolation != nil {
-		if slices.Contains([]string{"bridge", "host", "none", "ingress", a.namespace}, opts.Name) {
+		if reservedNetworkName(opts.Name, a.namespace) {
 			return nil, nil, errdefs.InvalidParameter(fmt.Errorf("reserved network name %q", opts.Name))
 		}
 		if opts.Driver != "" && opts.Driver != "bridge" && opts.Driver != "overlay" {

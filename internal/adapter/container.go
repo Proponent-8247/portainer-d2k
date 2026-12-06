@@ -371,12 +371,13 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		},
 		Spec: clusterSpec,
 	}
+	a.bindIsolationService(clusterSvc, created)
 	_, svcErr := a.client.CoreV1().Services(a.namespace).Create(ctx, clusterSvc, metav1.CreateOptions{})
-	if errors.IsAlreadyExists(svcErr) && a.ownService(ctx, clusterSvc.Name, opts.Name) == nil {
+	if errors.IsAlreadyExists(svcErr) && !a.containerServiceMatches(ctx, clusterSvc.Name, created) {
 		svcErr = errdefs.Conflict(fmt.Errorf("the name %q is taken by Service %q, which is not this container's", dockerName, clusterSvc.Name))
 	}
 	if svcErr != nil && !errors.IsAlreadyExists(svcErr) {
-		_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{})
+		_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
 		return "", nil, fmt.Errorf("unable to create ClusterIP service for %q: %w", opts.Name, svcErr)
 	}
 
@@ -390,19 +391,20 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 			svc.Spec.Selector[types.LabelManagedBy] = types.LabelManagedByValue
 			svc.Spec.Selector[isolationMemberLabel] = created.Labels[isolationMemberLabel]
 		}
+		a.bindIsolationService(svc, created)
 		if _, svcErr = a.client.CoreV1().Services(a.namespace).Create(ctx, svc, metav1.CreateOptions{}); svcErr != nil {
 			// Roll back the Deployment and ClusterIP service so we don't leave orphans.
-			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{})
-			a.deleteOwnService(ctx, serviceName(opts.Name), opts.Name)
+			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
+			a.deleteContainerService(ctx, serviceName(opts.Name), created)
 			return "", nil, fmt.Errorf("unable to create service for %q: %w", opts.Name, svcErr)
 		}
 	}
 
 	if scoped {
 		if err := a.ensureProjectDNSService(ctx, project, created); err != nil {
-			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{})
-			a.deleteOwnService(ctx, serviceName(opts.Name), opts.Name)
-			a.deleteOwnService(ctx, publishedServiceName(opts.Name), opts.Name)
+			_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, opts.Name, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))})
+			a.deleteContainerService(ctx, serviceName(opts.Name), created)
+			a.deleteContainerService(ctx, publishedServiceName(opts.Name), created)
 			return "", nil, err
 		}
 	}
@@ -411,8 +413,8 @@ func (a *KubernetesDockerAdapter) CreateContainer(ctx context.Context, opts RunO
 		// A newly created container has no running pods. Remove its record
 		// only if it still has the identity we just created.
 		_ = a.client.AppsV1().Deployments(a.namespace).Delete(ctx, created.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &created.UID}})
-		a.deleteOwnService(ctx, serviceName(created.Name), created.Name)
-		a.deleteOwnService(ctx, publishedServiceName(created.Name), created.Name)
+		a.deleteContainerService(ctx, serviceName(created.Name), created)
+		a.deleteContainerService(ctx, publishedServiceName(created.Name), created)
 		return "", nil, fmt.Errorf("unable to reconcile container network: %w", err)
 	}
 	return containerID(created.UID), warnings, nil
@@ -680,26 +682,39 @@ func (a *KubernetesDockerAdapter) RemoveContainer(ctx context.Context, name stri
 	// Refuse to remove containers that back a swarm service — the same guard
 	// Docker Swarm applies: "cannot remove a running container that is managed by swarm".
 	d, getErr := a.client.AppsV1().Deployments(a.namespace).Get(ctx, resolved, metav1GetOptions())
-	if getErr == nil && d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
+	if getErr != nil {
+		return fmt.Errorf("unable to resolve container identity: %w", getErr)
+	}
+	if d.Labels[types.LabelManagedBy] != types.LabelManagedByValue {
+		return errdefs.Forbidden(fmt.Errorf("container is not managed by d2k"))
+	}
+	if d.Labels[types.LabelSwarmManagedBy] == types.LabelSwarmManagedByValue {
 		return errdefs.Conflict(fmt.Errorf("cannot remove a running container that is managed by swarm: use docker service rm instead"))
 	}
 	// From here the removal runs to the end even if the client goes (Ctrl-C):
 	// stopping between steps would leave the container's Services behind.
 	// Only the wait for its pods to die ends with the client.
 	steps := context.WithoutCancel(ctx)
-	if getErr == nil && runsAsPod(*d) {
+	if err := a.revokeIsolationMembership(steps, *d, nil); err != nil {
+		return err
+	}
+	// In isolation mode, let owner-reference garbage collection retire Pods.
+	// Label-only deletion can kill a different workload after name reuse.
+	if a.isolation == nil && runsAsPod(*d) {
 		a.killRunOncePods(steps, resolved)
 	}
 
-	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID}}); err != nil {
+	if err := a.client.AppsV1().Deployments(a.namespace).Delete(steps, resolved, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &d.UID, ResourceVersion: &d.ResourceVersion}}); err != nil {
 		return fmt.Errorf("unable to delete deployment %q: %w", resolved, err)
 	}
 
 	// Best-effort Service deletion — remove ClusterIP DNS service and LB/NodePort service.
-	a.deleteOwnService(steps, serviceName(resolved), resolved)
-	a.deleteOwnService(steps, publishedServiceName(resolved), resolved)
+	a.deleteContainerService(steps, serviceName(resolved), d)
+	a.deleteContainerService(steps, publishedServiceName(resolved), d)
 
-	a.killPods(ctx, resolved)
+	if a.isolation == nil {
+		a.killPods(ctx, resolved)
+	}
 	return a.reconcileIsolationLocked(steps)
 }
 
